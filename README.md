@@ -1,0 +1,48 @@
+# Local private AI stack
+
+Open WebUI (http://127.0.0.1:8060) in front of LM Studio (1234) and two Splash servers, all on this laptop. Everything binds 127.0.0.1. Nothing leaves the machine, except web-search terms and the result pages fetched for them, and only from a chat where you switch web search on.
+
+    ./stack init       create .env (once; never overwritten)
+    ./stack start      start LM Studio's server, load the embedding model, start Tika (127.0.0.1:9998), SearXNG (127.0.0.1:8888) and Open WebUI
+    ./stack stop       stop Open WebUI, Tika, SearXNG and the watcher (LM Studio and Splash are left alone)
+    ./stack status     show what is up, plus any non-loopback listener
+    ./stack purge      remove files from deleted chats now; `start` does it automatically; refuses while Open WebUI runs
+    ./stack logs openwebui|tika|searxng|watcher|purge
+
+- Quit Bionic first; it fights LM Studio for the engine. `start` refuses while it runs.
+- Start each Splash server yourself (Qwen4-35B-A3B on 8050 — or Flash-Next there instead, one at a time — and Bonsai on 8051; see splash's own run notes) with `--default-reasoning-effort low` and `--max-cache-disk 0` (no prompt cache on disk; never add `--persistent-cache`). A server that is down just leaves its model out of the picker.
+- The first account created in the browser becomes the admin.
+- After the first start, Open WebUI saves most settings in its database. Editing `.env` then changes only environment-only values, e.g. `OFFLINE_MODE`, `DATA_DIR`, `WEBUI_SECRET_KEY`, `CORS_ALLOW_ORIGIN`; change the rest in Admin -> Settings.
+- If `status` shows openwebui `down` a few seconds after `start`, see `./stack logs openwebui` (likewise `./stack logs searxng` for searxng). Late start-up errors land there.
+- `start` refuses, and `status` warns, if Open WebUI's saved settings send data off this laptop: an OpenAI-compatible chat connection, the embedding URL or (with Tika) the Tika URL pointing elsewhere; a document-reading engine other than Tika or built-in; any reranking engine other than built-in; an embedding engine other than LM Studio. Web search is checked too: the engine must be SearXNG on 127.0.0.1 only, the page loader the built-in one, and no model, and no global model default, may have Web Search on by default; no account, and no global interface default, may have Web Search set to "Always"; fetching local addresses must stay off. Other Admin settings (Ollama connections, tool servers, image generation, audio) are not checked; keep them off. `start` and `purge` both refuse an existing `.env` without `SEARXNG_SECRET` and print the command that adds it.
+- `start` also runs a watcher: every 60 s, if LM Studio is open but its server or the embedding model is gone (e.g. after an update), it puts them back. It doesn't open LM Studio when it's closed (it checks first) and never changes its settings.
+- Tika needs `brew install tika`; `start` refuses without it.
+- One-time setup after first install, in Admin -> Documents: content extraction engine Tika, URL `http://127.0.0.1:9998`, server version 4, hybrid search on, reranking model `BAAI/bge-reranker-v2-m3`.
+- Download the reranker first (~2.3 GB), because Open WebUI runs offline: `openwebui/.venv/bin/hf download BAAI/bge-reranker-v2-m3`.
+- Keep `RAG_RERANKING_MODEL_TRUST_REMOTE_CODE=False` in `.env`, so no code from the model is run.
+- `openwebui/data/` holds your uploaded documents. Never commit it.
+- Deleting a chat in Open WebUI keeps its files; the next `./stack start` (or `./stack purge`) removes files nothing uses any more — upload, extracted text and search index — and compacts the databases. Files in kept chats, Knowledge, channels, notes, folders or models are never touched. A file attached to a message you never sent is removed too. If one file can't be removed, `start` warns each time until it is fixed (see `./stack logs purge`). Deleting a single message keeps its files until the whole chat is deleted. After upgrading Open WebUI, cleanup pauses (start warns) until it is re-checked for the new version.
+
+## Web search
+
+SearXNG (127.0.0.1:8888) is Open WebUI's search backend. It asks only DuckDuckGo and Brave; Open WebUI then fetches the result pages. `start` refuses without it.
+
+- Run the install and secret commands below from the repo folder (`cd ~/local-ai-stack` first).
+- Install once:
+
+      git clone https://github.com/searxng/searxng searxng/src
+      git -C searxng/src checkout 24d2ed53d4df3d2693700beae5c2db3a610e67e3
+      git -C searxng/src apply ../safari-impersonate.patch
+      uv venv --python 3.12 --seed searxng/.venv
+      searxng/.venv/bin/pip install -U pip setuptools wheel pyyaml msgspec typing-extensions pybind11
+      (cd searxng/src && ../.venv/bin/pip install --use-pep517 --no-build-isolation -e .)
+
+- The patch sets SearXNG's `DEFAULT_IMPERSONATE` to `safari17_0`: curl_cffi's current-Chrome connection style stalls on every connection on this Mac, the Safari 17 style works (tested 2026-12-14).
+- An `.env` made before web search existed needs the secret added: `printf '\nSEARXNG_SECRET=%s\n' "$(openssl rand -hex 32)" >> .env`
+- In Admin -> Settings -> Web Search: on, engine `searxng`, query URL `http://127.0.0.1:8888/search?q=<query>`, confirmation on with the pop-up text "Search terms leave this laptop. Any sensitive files in this chat? If yes, cancel and research in a new chat."
+- Keep Default Features -> Web Search unticked on every model, and Settings -> Interface -> Web Search on Default. `start` refuses otherwise.
+- If `start` refuses because a model has Web Search on by default but its Web Search capability is off: switch the capability on, untick Default Features -> Web Search, then switch it off again.
+- Never use web search in a chat with sensitive files: the search terms leave this laptop.
+- `logs/searxng.log` can hold search URLs from engine errors. It stays on this laptop; delete it if you want.
+- After upgrading Open WebUI, re-check the web-search settings keys (`./stack status` only knows the 0.13.5 names).
+- SearXNG is pinned to that commit (also noted above `SEARXNG_SECRET` in `env.example`). To update: undo the patch (`git -C searxng/src apply -R ../safari-impersonate.patch`), check out a newer commit, re-apply the patch; if it no longer applies, set `DEFAULT_IMPERSONATE` in `searx/network/client.py` to `"safari17_0"` by hand and regenerate the patch (`git -C searxng/src diff > searxng/safari-impersonate.patch`), re-run the live startup-network check, then bump the pin here and in `env.example`'s comment.

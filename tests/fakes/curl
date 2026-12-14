@@ -1,0 +1,18 @@
+#!/bin/bash
+echo "curl $*" >>"$HOME/fake.log"
+mkdir -p "$HOME/state"
+url=${!#}
+re=':([0-9]+)(/|$)'
+[[ $url =~ $re ]] || exit 7
+port=${BASH_REMATCH[1]}
+if [ "$port" = 1234 ] && [ -e "$HOME/state/ready_after" ]; then
+  n=$(cat "$HOME/state/ready_after")
+  n=$((n - 1))
+  if [ "$n" -le 0 ]; then rm -f "$HOME/state/ready_after"; : >"$HOME/state/up.1234"
+  else echo "$n" >"$HOME/state/ready_after"; fi
+fi
+for p in ${FAKE_UP_PORTS:-}; do
+  if [ "$p" = "$port" ]; then echo '{}'; exit 0; fi
+done
+if [ -e "$HOME/state/up.$port" ]; then echo '{}'; exit 0; fi
+exit 7

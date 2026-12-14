@@ -1,0 +1,9 @@
+.env
+.env.*
+openwebui/.venv/
+openwebui/data/
+logs/
+run/
+searxng/src/
+searxng/.venv/
+tests/__pycache__/

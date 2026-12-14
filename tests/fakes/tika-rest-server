@@ -1,0 +1,5 @@
+#!/bin/bash
+echo "tika-rest-server $*" >>"$HOME/fake.log"
+env >"$HOME/fake_tika.env.tmp"; mv "$HOME/fake_tika.env.tmp" "$HOME/fake_tika.env"
+# look like the real java process to ps (see Global Constraints)
+exec -a "java -jar $(dirname "$0")/tika-server-standard-0.0.0.jar $*" sleep 300

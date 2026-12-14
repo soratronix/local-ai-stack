@@ -1,0 +1,9 @@
+#!/bin/bash
+# Fake venv python for purge_run. Switches live in files ($HOME/state/purge_out, purge_rc) because purge_run starts from env -i.
+echo "python $*" >>"$HOME/fake.log"
+[ -e purge.py ] && [ -e unused-files.sql ] || { echo "fake python: purge.py or unused-files.sql missing"; exit 3; }
+env >"$HOME/fake_python.env.tmp"
+mv "$HOME/fake_python.env.tmp" "$HOME/fake_python.env"
+[ ! -e "$HOME/state/purge_out" ] || cat "$HOME/state/purge_out"
+[ ! -e "$HOME/state/purge_rc" ] || exit "$(cat "$HOME/state/purge_rc")"
+exit 0

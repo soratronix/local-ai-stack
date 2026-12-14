@@ -1,0 +1,9 @@
+#!/bin/bash
+echo "lsof $*" >>"$HOME/fake.log"
+for a in "$@"; do
+  if [ -n "${FAKE_LSOF_PORT:-}" ] && [ "$a" = "-iTCP:$FAKE_LSOF_PORT" ]; then
+    printf '%s\n' "${FAKE_LSOF:-}"
+    exit 0
+  fi
+done
+exit 1

@@ -1,0 +1,7 @@
+#!/bin/bash
+echo "open-webui $*" >>"$HOME/fake.log"
+env >"$HOME/fake_openwebui.env.tmp"
+mv "$HOME/fake_openwebui.env.tmp" "$HOME/fake_openwebui.env"
+trap 'kill $! 2>/dev/null; exit 0' TERM
+sleep 300 &
+wait

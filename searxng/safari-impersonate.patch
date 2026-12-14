@@ -1,0 +1,13 @@
+diff --git a/searx/network/client.py b/searx/network/client.py
+index 984daea4f..e8ef27931 100644
+--- a/searx/network/client.py
++++ b/searx/network/client.py
+@@ -16,7 +16,7 @@ from searx.extended_types import SXNG_Response
+ LOOP: asyncio.AbstractEventLoop = None  # pyright: ignore[reportAssignmentType]
+ 
+ # chrome is used by default
+-DEFAULT_IMPERSONATE = "chrome"
++DEFAULT_IMPERSONATE = "safari17_0"
+ NO_IMPERSONATE = "none"
+ 
+ 
