@@ -1,0 +1,4 @@
+#!/bin/bash
+echo "chrome $*" >>"$HOME/fake.log"
+env >"$HOME/fake_chrome.env.tmp"; mv "$HOME/fake_chrome.env.tmp" "$HOME/fake_chrome.env"
+exec -a "$0 $*" sleep 300

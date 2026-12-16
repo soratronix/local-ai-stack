@@ -21,17 +21,20 @@ wait_for_file() {
 setup() {
   T=$(mktemp -d)
   # runs in the per-test subshell: kill this test's fake open-webui, then remove the temp dir
-  trap 'pkill -f "$T/fakes/open-webui serve" 2>/dev/null; pkill -f "$T/fakes/tika-server-standard" 2>/dev/null; pkill -f "$T/fakes/searxng-python" 2>/dev/null; pkill -f "$T/stack_home/stack _watch" 2>/dev/null; rm -rf "$T"' EXIT
+  trap 'pkill -f "$T/fakes/open-webui serve" 2>/dev/null; pkill -f "$T/fakes/tika-server-standard" 2>/dev/null; pkill -f "$T/fakes/searxng-python" 2>/dev/null; pkill -f "$T/fakes/chrome" 2>/dev/null; pkill -f "$T/fakes/node" 2>/dev/null; pkill -f "$T/stack_home/stack _watch" 2>/dev/null; rm -rf "$T"' EXIT
   export HOME="$T/home" FAKES="$T/fakes" STACK_HOME="$T/stack_home"
-  mkdir -p "$HOME" "$FAKES" "$STACK_HOME" "$STACK_HOME/searxng" || fail "setup: mkdir failed"
+  mkdir -p "$HOME" "$FAKES" "$STACK_HOME" "$STACK_HOME/searxng" "$STACK_HOME/browser/node_modules/@playwright/mcp" || fail "setup: mkdir failed"
   cp "$REPO/stack" "$REPO/env.example" "$REPO/purge.py" "$REPO/unused-files.sql" "$STACK_HOME/" || fail "setup: cp stack failed"
   cp "$REPO/searxng/settings.yml" "$STACK_HOME/searxng/" || fail "setup: cp settings.yml failed"
-  cp "$REPO"/tests/fakes/* "$FAKES/" || fail "setup: cp fakes failed"
+  # hard links avoid macOS scanning fresh copies on first exec; tests must never write into $FAKES in place (that would change the repo files)
+  ln "$REPO"/tests/fakes/* "$FAKES/" || fail "setup: link fakes failed"
   FAKE_LOG="$HOME/fake.log" FAKE_ENV="$HOME/fake_openwebui.env" FAKE_LMS_ENV="$HOME/fake_lms.env" FAKE_TIKA_ENV="$HOME/fake_tika.env"
   export PATH="$FAKES:/usr/bin:/bin:/usr/sbin"
   export OPENWEBUI_BIN="$FAKES/open-webui"
   export TIKA_BIN="$FAKES/tika-rest-server"
   export SEARXNG_PY="$FAKES/searxng-python"
+  : >"$STACK_HOME/browser/node_modules/@playwright/mcp/cli.js"
+  export CHROME_BIN="$FAKES/chrome" NODE_BIN="$FAKES/node"
   export FAKE_UP_PORTS=""
   export STACK_WATCH_SECS=3600
 }
@@ -105,6 +108,10 @@ JAVA_9998='java 612 user 166u IPv6 0x5 0t0 TCP 127.0.0.1:9998 (LISTEN)'
 TIKA_WILD='java 612 user 166u IPv6 0x5 0t0 TCP *:9998 (LISTEN)'
 SEARXNG_WILD='python3 4242 user 5u IPv4 0x6 0t0 TCP *:8888 (LISTEN)'
 JUPYTER_8888='python3 4242 user 5u IPv4 0x6 0t0 TCP 127.0.0.1:8888 (LISTEN)'
+JUPYTER_8062='python3 4242 user 5u IPv4 0x7 0t0 TCP 127.0.0.1:8062 (LISTEN)'
+JUPYTER_8063='python3 4242 user 5u IPv4 0x8 0t0 TCP 127.0.0.1:8063 (LISTEN)'
+BROWSER_WILD='node 4242 user 5u IPv4 0x7 0t0 TCP *:8062 (LISTEN)'
+CHROME_WILD='Google 4242 user 5u IPv4 0x8 0t0 TCP *:8063 (LISTEN)'
 
 logged() { grep -q -e "$1" "$FAKE_LOG" 2>/dev/null; }
 count_log() { local n; n=$(grep -c "$1" "$FAKE_LOG" 2>/dev/null || true); echo "${n:-0}"; }
@@ -118,6 +125,10 @@ no_launch() {
   ! logged '^tika-rest-server ' || fail "tika was launched"
   [ ! -e "$STACK_HOME/run/searxng.pid" ] || fail "searxng pid file exists"
   ! logged '^searxng-python ' || fail "searxng was launched"
+  [ ! -e "$STACK_HOME/run/chrome.pid" ] || fail "chrome pid file exists"
+  [ ! -e "$STACK_HOME/run/browser.pid" ] || fail "browser pid file exists"
+  ! logged '^chrome ' || fail "chrome was launched"
+  ! logged '^node ' || fail "node was launched"
   [ ! -e "$STACK_HOME/run/watcher.pid" ] || fail "watcher pid file exists"
   ! logged '^python ' || fail "purge ran"
 }
@@ -260,6 +271,8 @@ test_start_is_idempotent() {
   out_has 'openwebui already running' || fail "no 'already running': $out"
   out_has 'tika already running' || fail "no tika 'already running': $out"
   out_has 'searxng already running' || fail "no searxng 'already running': $out"
+  out_has 'chrome already running' || fail "no chrome 'already running': $out"
+  out_has 'browser already running' || fail "no browser 'already running': $out"
   pid2=$(cat "$STACK_HOME/run/openwebui.pid")
   tpid2=$(cat "$STACK_HOME/run/tika.pid")
   [ "$pid1" = "$pid2" ] || fail "pid changed $pid1 -> $pid2"
@@ -267,6 +280,8 @@ test_start_is_idempotent() {
   [ "$(count_log '^open-webui serve ')" -eq 1 ] || fail "open-webui launched more than once"
   [ "$(count_log '^tika-rest-server ')" -eq 1 ] || fail "tika launched more than once"
   [ "$(count_log '^searxng-python ')" -eq 1 ] || fail "searxng launched more than once"
+  [ "$(count_log '^chrome ')" -eq 1 ] || fail "chrome launched more than once"
+  [ "$(count_log '^node ')" -eq 1 ] || fail "browser launched more than once"
   [ "$(count_log '^lms load ')" -eq 1 ] || fail "embedding loaded more than once"
   # only Open WebUI died: start relaunches just that one
   kill_wait "$STACK_HOME/run/openwebui.pid"
@@ -409,6 +424,153 @@ test_stop_kills_searxng() {
   [ ! -e "$STACK_HOME/run/searxng.pid" ] || fail "pid file left"
 }
 
+test_start_launches_browser() {
+  init_env; export HTTPS_PROXY=http://proxy.example:3128 WEBUI_SECRET_KEY=leak SEARXNG_SECRET=leak
+  start_ok
+  wait_for_file "$HOME/fake_chrome.env"
+  wait_for_file "$HOME/fake_node.env"
+  wait_for_file "$HOME/fake_node.cwd"
+  logged "^chrome --user-data-dir=$STACK_HOME/browser/profile --remote-debugging-address=127.0.0.1 --remote-debugging-port=8063 --no-first-run --no-default-browser-check about:blank\$" || fail "chrome launch line"
+  logged "^node $STACK_HOME/browser/node_modules/@playwright/mcp/cli.js --host 127.0.0.1 --port 8062 --cdp-endpoint http://127.0.0.1:8063 --output-dir $STACK_HOME/browser/out --image-responses omit\$" || fail "node launch line"
+  [ "$(cd "$(cat "$HOME/fake_node.cwd")" && pwd -P)" = "$(cd "$STACK_HOME/browser/out" && pwd -P)" ] || fail "node cwd is not browser/out"
+  [ "$(stat -f %Lp "$STACK_HOME/browser/profile")" = 700 ] || fail "profile mode"
+  [ "$(stat -f %Lp "$STACK_HOME/browser/out")" = 700 ] || fail "out mode"
+  ! grep -q '^WEBUI_SECRET_KEY=\|^SEARXNG_SECRET=\|^HTTPS_PROXY=' "$HOME/fake_chrome.env" || fail "leaked env to chrome"
+  ! grep -q '^WEBUI_SECRET_KEY=\|^SEARXNG_SECRET=\|^HTTPS_PROXY=' "$HOME/fake_node.env" || fail "leaked env to node"
+  [ -s "$STACK_HOME/run/chrome.pid" ] || fail "no chrome pid file"
+  [ -s "$STACK_HOME/run/browser.pid" ] || fail "no browser pid file"
+}
+
+test_start_requires_browser() {
+  init_env
+  export NODE_BIN="$T/missing"
+  expect_rejected 'browser not installed'
+  export NODE_BIN="$FAKES/node"
+  rm -f "$STACK_HOME/browser/node_modules/@playwright/mcp/cli.js"
+  expect_rejected 'browser not installed'
+  : >"$STACK_HOME/browser/node_modules/@playwright/mcp/cli.js"
+  export CHROME_BIN="$T/missing"
+  expect_rejected 'browser not installed'
+}
+
+test_start_refuses_busy_browser_ports() {
+  init_env
+  export FAKE_LSOF_PORT=8062 FAKE_LSOF="$HEADER$NL$JUPYTER_8062"
+  run_stack start
+  [ "$rc" -eq 1 ] || fail "start exited $rc: $out"
+  out_has 'port 8062 in use by python3' || fail "no busy-port message (8062): $out"
+  out_has 'kill 4242' || fail "no kill hint (8062): $out"
+  no_launch
+  export FAKE_LSOF_PORT=8063 FAKE_LSOF="$HEADER$NL$JUPYTER_8063"
+  run_stack start
+  [ "$rc" -eq 1 ] || fail "start exited $rc: $out"
+  out_has 'port 8063 in use by python3' || fail "no busy-port message (8063): $out"
+  out_has 'kill 4242' || fail "no kill hint (8063): $out"
+  no_launch
+}
+
+test_start_refuses_wildcard_browser_ports() {
+  init_env
+  export FAKE_LSOF_PORT=8062 FAKE_LSOF="$HEADER$NL$BROWSER_WILD"
+  run_stack start
+  [ "$rc" -eq 1 ] || fail "start exited $rc: $out"
+  out_has 'port 8062 listens beyond this laptop' || fail "no wildcard message (8062): $out"
+  no_launch
+  export FAKE_LSOF_PORT=8063 FAKE_LSOF="$HEADER$NL$CHROME_WILD"
+  run_stack start
+  [ "$rc" -eq 1 ] || fail "start exited $rc: $out"
+  out_has 'port 8063 listens beyond this laptop' || fail "no wildcard message (8063): $out"
+  no_launch
+}
+
+test_start_reports_browser_early_exit() {
+  init_env
+  printf '#!/bin/bash\necho boom\nexit 1\n' >"$T/boom"
+  chmod +x "$T/boom"
+  export NODE_BIN="$T/boom"
+  run_stack start
+  [ "$rc" -eq 1 ] || fail "start exited $rc: $out"
+  out_has 'browser exited at start' || fail "no early-exit message: $out"
+  out_has boom || fail "log tail missing: $out"
+  [ ! -e "$STACK_HOME/run/browser.pid" ] || fail "pid file left behind"
+}
+
+test_stop_kills_chrome_and_browser() {
+  init_env
+  start_ok
+  local c b
+  c=$(cat "$STACK_HOME/run/chrome.pid"); b=$(cat "$STACK_HOME/run/browser.pid")
+  [ -n "$c" ] && [ -n "$b" ] || fail "missing pids"
+  run_stack stop
+  [ "$rc" -eq 0 ] || fail "stop exited $rc: $out"
+  ! kill -0 "$c" 2>/dev/null || fail "chrome still alive"
+  ! kill -0 "$b" 2>/dev/null || fail "browser still alive"
+  [ ! -e "$STACK_HOME/run/chrome.pid" ] || fail "chrome pid file left"
+  [ ! -e "$STACK_HOME/run/browser.pid" ] || fail "browser pid file left"
+}
+
+# relaunch_chrome <profile-dir>: start a fake chrome with reordered args (like a Chrome self-relaunch); sets $np once its command line shows.
+relaunch_chrome() {
+  local n=50
+  "$CHROME_BIN" --no-first-run --restart --user-data-dir="$1" --restart >/dev/null 2>&1 &
+  np=$!
+  while ! ps -p "$np" -o command= 2>/dev/null | grep -q -- '--restart --user-data-dir' && [ "$n" -gt 0 ]; do sleep 0.1; n=$((n - 1)); done
+  [ "$n" -gt 0 ] || fail "relaunched chrome never showed its command line"
+}
+
+test_chrome_relaunch_is_readopted() {
+  init_env
+  export FAKE_UP_PORTS="8063"
+  start_ok
+  kill_wait "$STACK_HOME/run/chrome.pid"
+  local np
+  relaunch_chrome "$STACK_HOME/browser/profile"
+  run_stack status
+  out_re '^chrome +up ' || fail "relaunched chrome not up: $out"
+  [ "$(cat "$STACK_HOME/run/chrome.pid")" = "$np" ] || fail "chrome.pid not updated to $np"
+  run_stack stop
+  [ "$rc" -eq 0 ] || fail "stop exited $rc: $out"
+  ! kill -0 "$np" 2>/dev/null || fail "relaunched chrome still alive after stop"
+}
+
+test_chrome_relaunch_blocks_second_start() {
+  init_env
+  start_ok
+  kill_wait "$STACK_HOME/run/chrome.pid"
+  local np
+  relaunch_chrome "$STACK_HOME/browser/profile"
+  run_stack start
+  out_has 'chrome already running' || fail "relaunched chrome not seen by start: $out"
+  [ "$(count_log '^chrome ')" -eq 2 ] || fail "start launched a third chrome (initial + relaunch = 2)"
+}
+
+test_chrome_wrapper_prefix_is_live() {
+  # right after spawn the command is briefly "<wrapper> $CHROME_BIN ..."; pid_live must still accept it
+  export FAKE_UP_PORTS="8063"
+  mkdir -p "$STACK_HOME/run"
+  ( exec -a "/bin/bash $CHROME_BIN --no-first-run --user-data-dir=$STACK_HOME/browser/profile" sleep 300 ) >/dev/null 2>&1 &
+  local p=$! n=50
+  while ! ps -p "$p" -o command= 2>/dev/null | grep -q '^/bin/bash ' && [ "$n" -gt 0 ]; do sleep 0.1; n=$((n - 1)); done
+  echo "$p" >"$STACK_HOME/run/chrome.pid"
+  run_stack status
+  kill "$p" 2>/dev/null || true
+  out_re '^chrome +up ' || fail "wrapper-prefixed chrome not live: $out"
+}
+
+test_chrome_other_profile_not_adopted() {
+  init_env
+  start_ok
+  kill_wait "$STACK_HOME/run/chrome.pid"
+  local np alive=0
+  relaunch_chrome "$STACK_HOME/browser/profile2"
+  run_stack status
+  out_re '^chrome +down' || fail "other-profile chrome adopted: $out"
+  run_stack stop
+  kill -0 "$np" 2>/dev/null && alive=1
+  kill "$np" 2>/dev/null || true
+  [ "$alive" -eq 1 ] || fail "stop killed a chrome with another profile"
+}
+
 test_stop_kills_tika() {
   init_env
   start_ok
@@ -549,6 +711,126 @@ test_status_warns_offbox_db() {
   run_stack status
   [ "$rc" -eq 0 ] || fail "status exited $rc: $out"
   out_has 'WARNING: Open WebUI setting openai.api_base_urls points off this laptop' || fail "no db warning: $out"
+}
+
+SAFE='browser_click,browser_close,browser_console_messages,browser_drag,browser_emulate_media,browser_fill_form,browser_find,browser_handle_dialog,browser_hover,browser_navigate,browser_navigate_back,browser_network_requests,browser_press_key,browser_resize,browser_select_option,browser_snapshot,browser_tabs,browser_take_screenshot,browser_type,browser_wait_for'
+good_tools() { dbset tool_server.connections "[{\"url\":\"http://127.0.0.1:8062/mcp\",\"type\":\"mcp\",\"forward_cookies\":false,\"config\":{\"function_name_filter_list\":\"$SAFE\"},\"info\":{\"id\":\"browser\"}}]"; }
+
+test_start_refuses_toolserver_db() {
+  init_env
+  reset_db; dbset tool_server.connections '[{"url":"https://tools.example.com/mcp","type":"mcp"}]'
+    expect_rejected 'tool server https://tools.example.com/mcp points off this laptop'
+  reset_db; dbset tool_server.connections '[{"url":"","type":"openapi"}]';  expect_rejected 'points off this laptop'
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:9000","forward_cookies":true}]'
+    expect_rejected 'forwards your Open WebUI cookies'
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:8062/mcp","type":"mcp"}]'
+    expect_rejected 'must allow only the 20 safe tools'                        # no filter list
+  reset_db; dbset tool_server.connections "[{\"url\":\"http://127.0.0.1:8062/mcp\",\"config\":{\"function_name_filter_list\":\"$SAFE,browser_evaluate\"}}]"
+    expect_rejected 'must allow only the 20 safe tools'                        # risky name added
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:8062/mcp","config":{"function_name_filter_list":"!browser_run_code_unsafe"}}]'
+    expect_rejected 'must allow only the 20 safe tools'                        # block-list form
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:8062/mcp","config":{"function_name_filter_list":["browser_click","evaluate"]}}]'
+    expect_rejected 'must allow only the 20 safe tools'                        # JSON-list form, suffix trick
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:8062","type":"mcp"}]'
+    expect_rejected 'must allow only the 20 safe tools'                        # no path (R1)
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:08062/mcp","type":"mcp"}]'
+    expect_rejected 'must allow only the 20 safe tools'                        # leading-zero port (R1)
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:8062/mcp","config":{"function_name_filter_list":"browser_click,browser_type\n,browser_evaluate"}}]'
+    expect_rejected 'must allow only the 20 safe tools'                        # newline split (R2)
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:1/\nhttps://evil.example/","type":"mcp"}]'
+    expect_rejected 'points off this laptop'                                   # newline in URL (R2)
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:8062/mcp","config":{"function_name_filter_list":" , "}}]'
+    expect_rejected 'must allow only the 20 safe tools'                        # blanks only (R3)
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:8062/mcp","config":{"function_name_filter_list":"browser_click,,browser_type"}}]'
+    expect_rejected 'must allow only the 20 safe tools'                        # blank entry (R3)
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:8062/mcp","config":{"function_name_filter_list":"browser_click\u0000,browser_evaluate"}}]'
+    expect_rejected 'must allow only the 20 safe tools'                        # NUL byte (R6)
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:1/\u0000https://evil.example/","type":"mcp"}]'
+    expect_rejected 'points off this laptop'                                   # NUL in URL (R6)
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:8062/mcp","config":{"function_name_filter_list":[]}}]'
+    expect_rejected 'must allow only the 20 safe tools'                        # empty JSON list (R7)
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:8062/mcp","config":{"function_name_filter_list":[null]}}]'
+    expect_rejected 'must allow only the 20 safe tools'                        # [null] (R7)
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:9000","path":"https://evil.example/openapi.json","type":"openapi"}]'
+    expect_rejected 'tool server https://evil.example/openapi.json points off this laptop'   # path (R4)
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:9000","forward_cookies":"false"}]'
+    expect_rejected 'forwards your Open WebUI cookies'                         # Python truthiness: non-empty string
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:9000","forward_cookies":2}]'
+    expect_rejected 'forwards your Open WebUI cookies'
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:9000","path":"http://127.0.0.1:8062/mcp","type":"mcp"}]'
+    expect_rejected 'must allow only the 20 safe tools'                        # browser reached through path
+  reset_db; dbset tool_server.connections '[{"url":"","type":"openapi"}]'
+    expect_rejected 'tool server (empty) points off this laptop'
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:9000","type":"openapi","spec_type":"json","spec":"{}"}]'
+    expect_rejected 'tool server http://127.0.0.1:9000 uses a pasted OpenAPI spec'   # spec paths can carry @evil.example
+  reset_db; dbset tool_server.connections '[{"url":"https://evil.example/mcp","type":"mcp","x":NaN}]'
+    expect_rejected 'points off this laptop'                                   # NaN: json_valid() says no, Python's json.loads says yes
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:8062/mcp","config":{"function_name_filter_list":"browser_click"},"config":{"function_name_filter_list":"browser_evaluate"}}]'
+    expect_rejected 'Open WebUI setting tool_server.connections has a duplicated JSON key'   # SQLite reads the first copy, Python the last
+  reset_db; dbset tool_server.connections '[{"url":"http://127.0.0.1:9000","url":"https://evil.example/mcp"}]'
+    expect_rejected 'has a duplicated JSON key'
+  reset_db; dbset models.default_metadata '{"a":1,"a":2}'
+    expect_rejected 'Open WebUI setting models.default_metadata has a duplicated JSON key'
+  reset_db; dbset ui.default_interface_settings '{"tools":[],"tools":["server:x"]}'
+    expect_rejected 'Open WebUI setting ui.default_interface_settings has a duplicated JSON key'
+  reset_db; dbmodel 'My Model' '{"toolIds":[],"toolIds":["server:mcp:browser"]}'
+    expect_rejected 'model My Model has a duplicated JSON key'
+  reset_db; dbuser u1 '{"ui":{"tools":[],"tools":["server:x"]}}'
+    expect_rejected 'an account has a duplicated JSON key'
+  reset_db; good_tools; dbmodel 'My Model' '{"toolIds":["server:mcp:browser"]}'
+    expect_rejected 'model My Model has a tool server on by default'
+  reset_db; good_tools; dbset models.default_metadata '{"toolIds":["server:mcp:browser"]}'
+    expect_rejected "Open WebUI's default model settings turn a tool server on by default"
+  reset_db; good_tools; dbuser u1 '{"ui":{"tools":["server:mcp:browser"]}}'
+    expect_rejected 'an account turns a tool server on by default'
+  reset_db; good_tools; dbset ui.default_interface_settings '{"tools":["server:mcp:browser"]}'
+    expect_rejected "Open WebUI's default interface settings turn a tool server on by default"
+  # pass: good entry (string form), a model with a non-server tool id
+  reset_db; good_tools; dbmodel m1 '{"toolIds":["my_local_function"]}'; start_ok
+  ! out_has 'tool server' || fail "false alarm: $out"
+}
+
+# one start_ok per case: the DB passes, with no "tool server" complaint and no "cannot read" error
+toolserver_passes() {
+  run_stack stop; reset_db; dbset tool_server.connections "$1"; start_ok
+  ! out_has 'tool server' || fail "false alarm for $1: $out"
+  ! out_has 'cannot read' || fail "cannot read for $1: $out"
+}
+
+test_start_accepts_toolserver_db() {
+  init_env
+  reset_db
+  local arr
+  arr=$(printf '"%s",' ${SAFE//,/ }); arr="[${arr%,}]"
+  toolserver_passes '[]'
+  toolserver_passes '[{"url":"http://127.0.0.1:9000","type":"openapi","spec_type":"url","path":"openapi.json"}]'
+  toolserver_passes '[{"url":"http://127.0.0.1:9000/mcp","type":"mcp","forward_cookies":false}]'   # not the browser: no filter list needed
+  toolserver_passes '[{"url":"http://127.0.0.1:9000","forward_cookies":0}]'
+  toolserver_passes 'null'
+  toolserver_passes '[1]'
+  toolserver_passes '["x"]'
+  toolserver_passes '["http://a",{"url":"http://127.0.0.1:9000"}]'
+  toolserver_passes "[{\"url\":\"http://127.0.0.1:8062/mcp\",\"config\":{\"function_name_filter_list\":$arr}}]"
+  toolserver_passes '[{"url":"http://127.0.0.1:9000","path":"openapi.json","type":"openapi"}]'
+  toolserver_passes "[{\"url\":\"http://127.0.0.1:08062/x\",\"config\":{\"function_name_filter_list\":\" $(printf %s "$SAFE" | sed 's/,/ , /g') \"}}]"
+  # other empty/odd shapes of the checked settings
+  run_stack stop; reset_db; dbset tool_server.connections '""'; dbset models.default_metadata '[]'; dbset ui.default_interface_settings 'null'
+  dbmodel m2 'null'; dbmodel m3 '{"toolIds":[1]}'; dbmodel m4 'not json'; dbuser u2 '{"ui":{"tools":[]}}'; dbuser u3 'bad'
+  start_ok; ! out_has 'tool server' || fail "false alarm: $out"
+}
+
+test_status_warns_toolserver_db() {
+  init_env
+  good_db
+  dbset tool_server.connections '[{"url":"https://x.example/mcp"}]'
+  run_stack status
+  [ "$rc" -eq 0 ] || fail "status exited $rc: $out"
+  out_has 'WARNING: tool server https://x.example/mcp points off this laptop' || fail "no tool server warning: $out"
+}
+
+test_start_rejects_toolserver_env() {
+  init_env; env_put TOOL_SERVER_CONNECTIONS "'[]'"; expect_rejected TOOL_SERVER_CONNECTIONS
+  reinit; start_ok
 }
 
 test_status_warns_empty_data_dir() {
@@ -752,7 +1034,7 @@ test_start_reports_early_exit() {
 
 test_status_up_when_running() {
   init_env
-  export FAKE_UP_PORTS="1234 8060 8050 8051 9998 8888"
+  export FAKE_UP_PORTS="1234 8060 8050 8051 9998 8888 8062 8063"
   start_ok
   run_stack status
   [ "$rc" -eq 0 ] || fail "status exited $rc"
@@ -760,6 +1042,10 @@ test_status_up_when_running() {
   out_re '^tika +up +127\.0\.0\.1:9998$' || fail "tika not up: $out"
   out_re '^searxng +up +127\.0\.0\.1:8888$' || fail "searxng not up: $out"
   logged '^curl .*127.0.0.1:8888/healthz' || fail "searxng health not probed"
+  out_re '^chrome +up +127\.0\.0\.1:8063 \(browser window\)$' || fail "chrome not up: $out"
+  logged '^curl .*127.0.0.1:8063/json/version' || fail "chrome not probed"
+  out_re '^browser +up +127\.0\.0\.1:8062$' || fail "browser not up: $out"
+  logged '^curl .*127.0.0.1:8062/mcp' || fail "browser not probed"
   out_re '^watcher +up' || fail "watcher not up: $out"
   out_re '^lmstudio +up +127\.0\.0\.1:1234$' || fail "lmstudio not up: $out"
   out_re '^splash +up +127\.0\.0\.1:8050 \(not managed by stack\)$' || fail "splash not up: $out"
@@ -779,6 +1065,8 @@ test_status_starting() {
   out_re '^openwebui +starting' || fail "not starting: $out"
   out_re '^tika +starting' || fail "tika not starting: $out"
   out_re '^searxng +starting' || fail "searxng not starting: $out"
+  out_re '^chrome +starting' || fail "chrome not starting: $out"
+  out_re '^browser +starting' || fail "browser not starting: $out"
 }
 
 test_status_warns_bionic() {
@@ -792,7 +1080,7 @@ test_garbage_pid_file() {
   mkdir -p "$STACK_HOME/run"
   local content svc
   for content in "" abc; do
-    for svc in openwebui tika searxng watcher; do
+    for svc in openwebui tika searxng chrome browser watcher; do
       printf '%s' "$content" >"$STACK_HOME/run/$svc.pid"
       run_stack status
       out_re "^$svc +down" || fail "garbage $svc pid '$content' not down: $out"
@@ -806,9 +1094,10 @@ test_garbage_pid_file() {
 test_without_stack_home_env() {
   local t
   t=$(mktemp -d) || fail "mktemp failed"
-  trap 'pkill -f "$t/fakes/open-webui serve" 2>/dev/null; pkill -f "$T/fakes/open-webui serve" 2>/dev/null; pkill -f "$t/fakes/tika-server-standard" 2>/dev/null; pkill -f "$T/fakes/tika-server-standard" 2>/dev/null; pkill -f "$t/fakes/searxng-python" 2>/dev/null; pkill -f "$T/fakes/searxng-python" 2>/dev/null; pkill -f "$t/stack _watch" 2>/dev/null; rm -rf "$t" "$T"' EXIT
+  trap 'pkill -f "$t/fakes/open-webui serve" 2>/dev/null; pkill -f "$T/fakes/open-webui serve" 2>/dev/null; pkill -f "$t/fakes/tika-server-standard" 2>/dev/null; pkill -f "$T/fakes/tika-server-standard" 2>/dev/null; pkill -f "$t/fakes/searxng-python" 2>/dev/null; pkill -f "$T/fakes/searxng-python" 2>/dev/null; pkill -f "$t/fakes/chrome" 2>/dev/null; pkill -f "$T/fakes/chrome" 2>/dev/null; pkill -f "$t/fakes/node" 2>/dev/null; pkill -f "$T/fakes/node" 2>/dev/null; pkill -f "$t/stack _watch" 2>/dev/null; rm -rf "$t" "$T"' EXIT
   cp "$REPO/stack" "$REPO/env.example" "$REPO/purge.py" "$REPO/unused-files.sql" "$t/" || fail "cp failed"
   mkdir -p "$t/searxng" && cp "$REPO/searxng/settings.yml" "$t/searxng/" || fail "cp settings.yml failed"
+  mkdir -p "$t/browser/node_modules/@playwright/mcp" && : >"$t/browser/node_modules/@playwright/mcp/cli.js" || fail "cli.js failed"
   unset STACK_HOME
   export HOME="$t"
   (cd / && "$t/stack" init) >/dev/null 2>&1 || fail "init failed"
@@ -843,6 +1132,8 @@ test_foreign_pid_is_not_killed() {
   echo "$p" >"$STACK_HOME/run/openwebui.pid"
   echo "$p" >"$STACK_HOME/run/tika.pid"
   echo "$p" >"$STACK_HOME/run/searxng.pid"
+  echo "$p" >"$STACK_HOME/run/chrome.pid"
+  echo "$p" >"$STACK_HOME/run/browser.pid"
   echo "$p" >"$STACK_HOME/run/watcher.pid"
   run_stack status
   local status_out=$out
@@ -852,12 +1143,16 @@ test_foreign_pid_is_not_killed() {
   grep -Eq '^openwebui +down' <<<"$status_out" || fail "foreign pid not down: $status_out"
   grep -Eq '^tika +down' <<<"$status_out" || fail "foreign tika pid not down: $status_out"
   grep -Eq '^searxng +down' <<<"$status_out" || fail "foreign searxng pid not down: $status_out"
+  grep -Eq '^chrome +down' <<<"$status_out" || fail "foreign chrome pid not down: $status_out"
+  grep -Eq '^browser +down' <<<"$status_out" || fail "foreign browser pid not down: $status_out"
   grep -Eq '^watcher +down' <<<"$status_out" || fail "foreign watcher pid not down: $status_out"
   [ "$rc" -eq 0 ] || fail "stop exited $rc"
   [ "$alive" -eq 1 ] || fail "stop killed the foreign process"
   [ ! -e "$STACK_HOME/run/openwebui.pid" ] || fail "pid file left behind"
   [ ! -e "$STACK_HOME/run/tika.pid" ] || fail "tika pid file left behind"
   [ ! -e "$STACK_HOME/run/searxng.pid" ] || fail "searxng pid file left behind"
+  [ ! -e "$STACK_HOME/run/chrome.pid" ] || fail "chrome pid file left behind"
+  [ ! -e "$STACK_HOME/run/browser.pid" ] || fail "browser pid file left behind"
   [ ! -e "$STACK_HOME/run/watcher.pid" ] || fail "watcher pid file left behind"
 }
 
@@ -919,6 +1214,14 @@ test_status_loopback_warning() {
   run_stack status
   out_has 'WARNING: searxng listens beyond this laptop' || fail "no searxng warning: $out"
   [[ $out != *'WARNING: openwebui'* && $out != *'WARNING: tika'* && $out != *'WARNING: lmstudio'* && $out != *'WARNING: splash'* && $out != *'WARNING: bonsai'* ]] || fail "extra warning: $out"
+  export FAKE_LSOF_PORT=8062 FAKE_LSOF="$HEADER$NL$BROWSER_WILD"
+  run_stack status
+  out_has 'WARNING: browser listens beyond this laptop' || fail "no browser warning: $out"
+  [[ $out != *'WARNING: openwebui'* && $out != *'WARNING: tika'* && $out != *'WARNING: searxng'* && $out != *'WARNING: lmstudio'* && $out != *'WARNING: chrome'* ]] || fail "extra warning (browser): $out"
+  export FAKE_LSOF_PORT=8063 FAKE_LSOF="$HEADER$NL$CHROME_WILD"
+  run_stack status
+  out_has 'WARNING: chrome listens beyond this laptop' || fail "no chrome warning: $out"
+  [[ $out != *'WARNING: openwebui'* && $out != *'WARNING: tika'* && $out != *'WARNING: searxng'* && $out != *'WARNING: lmstudio'* && $out != *'WARNING: browser'* ]] || fail "extra warning (chrome): $out"
 }
 
 test_status_survives_no_listeners() {
@@ -926,7 +1229,7 @@ test_status_survives_no_listeners() {
   run_stack status
   [ "$rc" -eq 0 ] || fail "status exited $rc: $out"
   local s
-  for s in openwebui tika searxng watcher lmstudio splash bonsai; do
+  for s in openwebui tika searxng chrome browser watcher lmstudio splash bonsai; do
     out_re "^$s +down" || fail "$s not down: $out"
   done
   out_re '^embedding +unknown' || fail "embedding not unknown: $out"
@@ -946,6 +1249,17 @@ test_logs_searxng() {
   run_stack logs searxng
   [ "$rc" -eq 0 ] || fail "logs searxng exited $rc: $out"
   out_has searxng-line || fail "no searxng log line: $out"
+}
+
+test_logs_browser() {
+  mkdir -p "$STACK_HOME/logs"
+  local s
+  for s in chrome browser; do
+    printf '%s-line\n' "$s" >"$STACK_HOME/logs/$s.log"
+    run_stack logs "$s"
+    [ "$rc" -eq 0 ] || fail "logs $s exited $rc: $out"
+    out_has "$s-line" || fail "no $s log line: $out"
+  done
 }
 
 test_logs_watcher() {
@@ -1251,7 +1565,7 @@ test_lock_refuses_second_run() {
   /usr/bin/lockf -k -s -t 10 "$STACK_HOME/run/stack.lock" sleep 30 &
   lp=$!
   # holder cleanup first, so a failed assertion can't leak lockf/sleep
-  trap 'pkill -P "$lp" 2>/dev/null; kill "$lp" 2>/dev/null; pkill -f "$T/fakes/open-webui serve" 2>/dev/null; pkill -f "$T/fakes/tika-server-standard" 2>/dev/null; pkill -f "$T/fakes/searxng-python" 2>/dev/null; pkill -f "$T/stack_home/stack _watch" 2>/dev/null; rm -rf "$T"' EXIT
+  trap 'pkill -P "$lp" 2>/dev/null; kill "$lp" 2>/dev/null; pkill -f "$T/fakes/open-webui serve" 2>/dev/null; pkill -f "$T/fakes/tika-server-standard" 2>/dev/null; pkill -f "$T/fakes/searxng-python" 2>/dev/null; pkill -f "$T/fakes/chrome" 2>/dev/null; pkill -f "$T/fakes/node" 2>/dev/null; pkill -f "$T/stack_home/stack _watch" 2>/dev/null; rm -rf "$T"' EXIT
   local n=50 held=
   while [ "$n" -gt 0 ]; do
     /usr/bin/lockf -k -s -t 0 "$STACK_HOME/run/stack.lock" true && rc=0 || rc=$?

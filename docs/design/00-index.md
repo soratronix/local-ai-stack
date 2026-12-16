@@ -45,7 +45,8 @@ should be switched off in its settings (owner action, Module 4).
 - Docker Desktop installed but not running; Java not installed; Homebrew, uv, Python 3.12 available.
 - Ports: the owner's ports registry is the source of truth
   (3000/8000/8001/5173/8080 are used by other projects). splash moved to 8050 (Flash-Next) and 8051
-  (Bonsai) on 2026-11-27. This stack's row: `local-ai-stack` (8060, 8061, 8888, 9998).
+  (Bonsai) on 2026-11-27. This stack's rows: `local-ai-stack` (8060, 8061, 8062, 8063, 8888, 9998) and
+  `local-ai-stack (tests)` (8064-8069, reserved for tests that need a real port).
 - Bionic and LM Studio fight over the same local engine when both run — the owner quits Bionic
   while using this stack.
 - Open WebUI supports Python 3.11/3.12 only (not 3.13).
@@ -77,11 +78,14 @@ Everything lives in `~/local-ai-stack/`:
 |---|---|---|
 | Open WebUI | 8060 | native (uv venv, Python 3.12) |
 | LM Studio server | 1234 | existing, started headless with `lms server start` |
-| splash Flash-Next | 8050 | existing, owner starts it |
+| splash (Qwen4 default) | 8050 | existing, owner starts it |
 | splash Bonsai | 8051 | existing, owner starts it |
 | Tika | 9998 | Homebrew `tika` |
 | SearXNG | 8888 | native (venv) |
-| Open Terminal | 8061 → container 8000 | Docker |
+| Open Terminal | 8061 → container 8000 | Docker (module 4, planned) |
+| Browser tool (Playwright MCP) | 8062 | native (node, `browser/`) |
+| Stack Chrome (remote debugging) | 8063 | Google Chrome, own profile `browser/profile` |
+| Tests (reserved) | 8064-8069 | only while a test runs |
 
 ## Modules (build in this order, one at a time — plan, build, verify, then the next)
 | # | Module | File | Status |
@@ -92,7 +96,7 @@ Everything lives in `~/local-ai-stack/`:
 | 2c | LM Studio watcher (re-load embedding model) | [02c-lmstudio-watcher.md](02c-lmstudio-watcher.md) | built 2026-12-13 (56 tests, live-gated) |
 | 2d | Page numbers in citations (Docling) | [02d-docling-page-citations.md](02d-docling-page-citations.md) | open issue — after Module 3 |
 | 3 | Web search: SearXNG | [03-websearch.md](03-websearch.md) | built + live-gated 2026-12-14 (84 + 25 tests) |
-| 3b | Live browser tool (Browser MCP in Open WebUI) | — (not designed yet) | NEXT (owner 2026-12-14); needs no-login Chrome profile, pinned version, per-chat on/off |
+| 3b | Live browser: Playwright MCP + real Chrome | [03b-live-browser.md](03b-live-browser.md) | built + live-gated 2026-12-16 (99 tests), commit `62d0d81` |
 | 4 | Sandbox: Open Terminal (Docker) | [04-sandbox.md](04-sandbox.md) | designed |
 
 Each module's "Done when" is its test gate; a module is not finished until its checks pass.

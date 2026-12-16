@@ -7,3 +7,6 @@ run/
 searxng/src/
 searxng/.venv/
 tests/__pycache__/
+browser/node_modules/
+browser/profile/
+browser/out/

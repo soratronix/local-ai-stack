@@ -1,0 +1,5 @@
+#!/bin/bash
+echo "node $*" >>"$HOME/fake.log"
+pwd >"$HOME/fake_node.cwd"
+env >"$HOME/fake_node.env.tmp"; mv "$HOME/fake_node.env.tmp" "$HOME/fake_node.env"
+exec -a "$0 $*" sleep 300

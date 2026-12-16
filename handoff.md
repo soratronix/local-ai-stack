@@ -1,7 +1,6 @@
 # Handoff — Local Private AI Stack
 
-Last updated: 2026-12-14 (Module 3 built + live-gated; Modules 2 + 2c committed `bfc3d8b` and merged into `main`;
-splash 1.8.1 with Qwen4 on 8050).
+Last updated: 2026-12-16 (Module 3b built + live-gated, committed `62d0d81` on `main`; ports registry updated).
 
 ## What this is
 A private, local-only AI workspace for analysing **sensitive** pptx / xlsx / pdf files: Open WebUI
@@ -138,8 +137,25 @@ See `docs/design/02d-docling-page-citations.md`. After Module 3.
   Web Search switch under the message box's + / Integrations menu. After an Open WebUI upgrade re-check the
   web-search keys. Updating SearXNG: see README (revert patch, checkout, re-apply, re-run startup check, bump pin).
 - Plan + review history: `docs/superpowers/plans/2026-12-13-module3-websearch.md`; spec `docs/design/03-websearch.md`.
-- Next: Module 3b (Browser MCP live browser, owner 2026-12-14), then 2d (Docling page citations), then Module 4.
-- Published 2026-12-14 as public repo `soratronix/local-ai-stack` (fresh single commit, personal details scrubbed).
+- Next: Module 3b (done 2026-12-16), then 2d, then Module 4.
+
+## Module 3b — Live browser (Playwright MCP + real Chrome) — built + live-gated 2026-12-16, commit `62d0d81`
+- Purpose (owner): read pages behind bot checks through a real browser, as the LM Studio Browser MCP plugin did.
+- Design `docs/design/03b-live-browser.md`; plan + review history `docs/superpowers/plans/2026-12-14-module3b-live-browser.md`.
+- `./stack` runs a visible Chrome (own profile `browser/profile`, DevTools 127.0.0.1:8063) and Playwright MCP
+  0.0.87 (`browser/`, 127.0.0.1:8062, `--cdp-endpoint`). `start` refuses tool-server settings that widen it:
+  allow-list of exactly 20 tools, no cookie forwarding, loopback URL, not a model/user default tool.
+- Live gate (owner, 2026-12-16): browser off = no connections; browser on = Cloudflare test page passed
+  ("You bypassed the Cloudflare challenge"); every 8062 connection 127.0.0.1↔127.0.0.1; restart kept settings.
+- Found in the gate and fixed: Chrome relaunches itself after an auto-update (new pid, reordered args) — `stack`
+  now re-adopts the single Chrome on its profile (`chrome_adopt`); tests hard-link fakes (macOS scans each fresh
+  copy on first run, 0.3–0.6 s, which made the 2 s start check flaky). 99 tests pass.
+- Owner setup traps (now in README): add the tool under Admin → Settings → **Integrations → External Tool Servers**
+  (not model Connections), Type **MCP** (OpenAPI fails), then reload the page. The connection shows in chats as its name.
+- Owner's ports registry (private spreadsheet): row
+  `local-ai-stack` has 8062/8063; new row `local-ai-stack (tests)` reserves 8064–8069; AI-Fast row says Qwen4 on 8050.
+- Public repo `soratronix/local-ai-stack` (2026-12-14 copy, Modules 1–3): owner asked 2026-12-16 to republish with 3b.
+- Next: 2d (Docling page citations), then Module 4 (sandbox).
 
 ## Carry into Module 3 / known minors (not blocking)
 - Module 3 must extend `db_offbox` with the web-search keys (SearXNG URL loopback, engine allowlist).
@@ -155,7 +171,7 @@ See `docs/design/02d-docling-page-citations.md`. After Module 3.
 - splash: Qwen4 **8050** (`local/Qwen4-35B-A3B`; Flash-Next `local/Qwen3.8-Flash-Next` can run there instead),
   Bonsai **8051** (`local/Ternary-Bonsai-2.5-27B`)
   — both wired in as separate connections (`OPENAI_API_BASE_URLS` has 3 entries) and status lines.
-- Open WebUI **8060**, Open Terminal **8061** (8100 is NOMAD's), SearXNG 8888, Tika 9998 — row
+- Open WebUI **8060**, Open Terminal **8061** (8100 is NOMAD's), browser MCP 8062, stack Chrome 8063, SearXNG 8888, Tika 9998, tests 8064–8069 — row
   `local-ai-stack` added to the owner's ports registry.
 - Plan, 00-index, 01-core and 04-sandbox updated; pre-edit copy of docs in the session scratchpad.
 
