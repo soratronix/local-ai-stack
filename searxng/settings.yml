@@ -1,0 +1,21 @@
+# SearXNG settings for local-ai-stack. Secret, bind address and port come from ./stack (env).
+use_default_settings:
+  engines:
+    keep_only:          # owner decision 2026-12-14 (second O1-A): only these receive search terms
+      - duckduckgo
+      - brave
+engines:                # merges with keep_only (searx/settings_loader.py): brave ships disabled: true
+  - name: brave
+    disabled: false
+general:
+  debug: false
+server:
+  limiter: false
+  public_instance: false
+  image_proxy: false
+plugins: {}             # Stage 3 r2: replaces the default plugin list wholesale; tracker_url_remover's init()
+                        # downloads ClearURLs rules at startup even when inactive. Open WebUI's JSON queries need no plugins.
+search:
+  formats:
+    - html
+    - json

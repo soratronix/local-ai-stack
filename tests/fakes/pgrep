@@ -1,0 +1,8 @@
+#!/bin/bash
+echo "pgrep $*" >>"$HOME/fake.log"
+case "${!#}" in
+  Bionic) [ "${FAKE_BIONIC:-}" = 1 ] || exit 1 ;;
+  "LM Studio") [ "${FAKE_LMSTUDIO_APP:-}" = 1 ] || exit 1 ;;
+  *) exit 1 ;;
+esac
+echo 4242

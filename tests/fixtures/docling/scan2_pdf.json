@@ -1,0 +1,122 @@
+{
+ "body": {
+  "children": [
+   {
+    "$ref": "#/texts/0"
+   },
+   {
+    "$ref": "#/texts/1"
+   }
+  ],
+  "content_layer": "body",
+  "label": "unspecified",
+  "meta": null,
+  "name": "_root_",
+  "parent": null,
+  "self_ref": "#/body"
+ },
+ "form_items": [],
+ "furniture": {
+  "children": [],
+  "content_layer": "furniture",
+  "label": "unspecified",
+  "meta": null,
+  "name": "_root_",
+  "parent": null,
+  "self_ref": "#/furniture"
+ },
+ "groups": [],
+ "key_value_items": [],
+ "name": "scan2",
+ "origin": {
+  "binary_hash": 12316653286146661078,
+  "filename": "scan2.pdf",
+  "mimetype": "application/pdf",
+  "uri": null
+ },
+ "pages": {
+  "1": {
+   "image": null,
+   "page_no": 1,
+   "size": {
+    "height": 192.0,
+    "width": 816.0
+   }
+  },
+  "2": {
+   "image": null,
+   "page_no": 2,
+   "size": {
+    "height": 192.0,
+    "width": 816.0
+   }
+  }
+ },
+ "pictures": [],
+ "schema_name": "DoclingDocument",
+ "tables": [],
+ "texts": [
+  {
+   "children": [],
+   "content_layer": "body",
+   "formatting": null,
+   "hyperlink": null,
+   "label": "text",
+   "meta": null,
+   "orig": "Scanned page one: the green frog jumps.",
+   "parent": {
+    "$ref": "#/body"
+   },
+   "prov": [
+    {
+     "bbox": {
+      "b": 93.99999988148147,
+      "coord_origin": "BOTTOMLEFT",
+      "l": 20.000000411111124,
+      "r": 411.3333337444445,
+      "t": 115.33333321481481
+     },
+     "charspan": [
+      0,
+      39
+     ],
+     "page_no": 1
+    }
+   ],
+   "self_ref": "#/texts/0",
+   "text": "Scanned page one: the green frog jumps."
+  },
+  {
+   "children": [],
+   "content_layer": "body",
+   "formatting": null,
+   "hyperlink": null,
+   "label": "section_header",
+   "level": 1,
+   "meta": null,
+   "orig": "Scanned page two: total cost 4500 euro.",
+   "parent": {
+    "$ref": "#/body"
+   },
+   "prov": [
+    {
+     "bbox": {
+      "b": 92.80662388055342,
+      "coord_origin": "BOTTOMLEFT",
+      "l": 19.919682493875072,
+      "r": 403.74999492493174,
+      "t": 115.6963295385124
+     },
+     "charspan": [
+      0,
+      39
+     ],
+     "page_no": 2
+    }
+   ],
+   "self_ref": "#/texts/1",
+   "text": "Scanned page two: total cost 4500 euro."
+  }
+ ],
+ "version": "1.13.0"
+}

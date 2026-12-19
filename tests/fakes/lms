@@ -1,0 +1,22 @@
+#!/bin/bash
+# fake lms: state lives under $HOME/state; see tests/test_stack.sh
+mkdir -p "$HOME/state"
+echo "lms $*" >>"$HOME/fake.log"
+{ env; echo ---; } >>"$HOME/fake_lms.env"
+case "${1:-}" in
+  ps)
+    [ -n "${FAKE_LMS_PS:-}" ] && echo "$FAKE_LMS_PS"
+    [ -e "$HOME/state/emb" ] && echo text-embedding-nomic-embed-text-v1.5
+    ;;
+  load) echo fake-lms-noise; echo fake-lms-err >&2; : >"$HOME/state/emb" ;;
+  server)
+    if [ "${2:-}" = start ]; then
+      echo fake-lms-noise; echo fake-lms-err >&2
+      if [ "${FAKE_LMS_NEVER_READY:-}" = 1 ]; then :
+      elif [ -n "${FAKE_LMS_READY_AFTER:-}" ]; then echo "$FAKE_LMS_READY_AFTER" >"$HOME/state/ready_after"
+      else : >"$HOME/state/up.1234"
+      fi
+    fi
+    ;;
+esac
+exit 0

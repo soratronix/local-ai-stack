@@ -1,0 +1,15 @@
+.env
+.env.*
+openwebui/.venv/
+openwebui/data/
+logs/
+run/
+searxng/src/
+searxng/.venv/
+tests/__pycache__/
+browser/node_modules/
+browser/profile/
+browser/out/
+docling/.venv/
+docling/models/
+docling/scratch/

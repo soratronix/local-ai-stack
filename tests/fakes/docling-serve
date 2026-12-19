@@ -1,0 +1,6 @@
+#!/bin/bash
+echo "docling-serve $*" >>"$HOME/fake.log"
+# cwd first: tests wait on the env file, then read this one
+pwd -P >"$HOME/fake_docling.cwd"
+env >"$HOME/fake_docling.env.tmp"; mv "$HOME/fake_docling.env.tmp" "$HOME/fake_docling.env"
+exec -a "$0 $*" sleep 300

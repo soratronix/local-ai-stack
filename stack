@@ -1,0 +1,556 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+STACK_HOME="${STACK_HOME:-$(CDPATH= cd "$(dirname "$0")" && pwd)}"
+CDPATH= cd "$STACK_HOME"
+# lms, pgrep, curl, lsof are called by bare name so test fakes on PATH win.
+PATH="$PATH:/usr/sbin:$HOME/.lmstudio/bin"
+command -v lsof >/dev/null || { echo "lsof not found"; exit 1; }
+OPENWEBUI_BIN="${OPENWEBUI_BIN:-$STACK_HOME/openwebui/.venv/bin/open-webui}"
+DOCLING_BIN="${DOCLING_BIN:-$STACK_HOME/docling/.venv/bin/docling-serve}"
+OW_LOADER="${OW_LOADER:-$STACK_HOME/openwebui/.venv/lib/python3.12/site-packages/open_webui/retrieval/loaders/main.py}"
+OW_RETRIEVAL="${OW_RETRIEVAL:-$STACK_HOME/openwebui/.venv/lib/python3.12/site-packages/open_webui/routers/retrieval.py}"
+DOCLING_MARKER='# local-ai-stack: docling-pages'
+SEARXNG_PY="${SEARXNG_PY:-$STACK_HOME/searxng/.venv/bin/python}"
+CHROME_BIN="${CHROME_BIN:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"
+NODE_BIN="${NODE_BIN:-/opt/homebrew/bin/node}"
+PW_CLI="$STACK_HOME/browser/node_modules/@playwright/mcp/cli.js"
+STACK_WAIT_SECS="${STACK_WAIT_SECS:-60}"
+WATCH_SECS="${STACK_WATCH_SECS:-60}"
+LMS_URL=http://127.0.0.1:1234/v1/models
+URL_RE='^http://127\.0\.0\.1:[0-9]+(/[^[:space:]]*)?$'
+EMB=text-embedding-nomic-embed-text-v1.5
+# the only Playwright MCP tools Open WebUI may expose (port 8062); the other five (evaluate, run_code_unsafe, file_upload, drop, network_request) stay off
+BROWSER_TOOLS=browser_click,browser_close,browser_console_messages,browser_drag,browser_emulate_media,browser_fill_form,browser_find,browser_handle_dialog,browser_hover,browser_navigate,browser_navigate_back,browser_network_requests,browser_press_key,browser_resize,browser_select_option,browser_snapshot,browser_tabs,browser_take_screenshot,browser_type,browser_wait_for
+
+usage() { echo "usage: ./stack init|start|stop|status|purge|logs <svc>" >&2; exit 2; }
+
+cmd_init() {
+  if [ -e .env ]; then echo ".env exists, leaving it alone"; return 0; fi
+  local secret searx dkey c tmp
+  secret=$(openssl rand -hex 32)
+  searx=$(openssl rand -hex 32)
+  dkey=$(openssl rand -hex 32)
+  tmp=$(mktemp "$STACK_HOME/.env.XXXXXX")
+  trap 'rm -f "${tmp:-}"' EXIT
+  chmod 600 "$tmp"
+  c=$(cat env.example)
+  c=${c//__SECRET__/$secret}
+  c=${c//__SEARXNG_SECRET__/$searx}
+  c=${c//__DOCLING_API_KEY__/$dkey}
+  c=${c//__STACK_HOME__/$STACK_HOME}
+  printf '%s\n' "$c" >"$tmp"
+  mv "$tmp" .env
+}
+
+die() { echo "$*"; exit 1; }
+
+# env_get KEY: read a non-secret .env value in a clean shell, so a value exported by the caller can't hide a missing line.
+env_get() { env -i /bin/bash -c 'set -a; . ./.env; eval "printf %s \"\${$1:-}\""' _ "$1"; }
+
+# chrome_cmd_ok CMD: CMD is the stack's main Chrome - holds the binary (maybe after a spawn wrapper like nohup) and carries this profile flag as a whole argument anywhere.
+chrome_cmd_ok() {
+  case $1 in *"$CHROME_BIN "*) ;; *) return 1 ;; esac
+  case "${1#*"$CHROME_BIN"} " in *" --user-data-dir=$STACK_HOME/browser/profile "*) return 0 ;; esac
+  return 1
+}
+
+# chrome_adopt: Chrome relaunches itself (auto-update) with a new pid; if chrome.pid is dead, re-find the one main Chrome on our profile and rewrite it.
+chrome_adopt() {
+  local pid cmd found= n=0
+  pid_live run/chrome.pid chrome && return 0
+  while read -r pid cmd; do
+    chrome_cmd_ok "$cmd" || continue
+    found=$pid; n=$((n + 1))
+  done < <(ps -ax -o pid=,command= 2>/dev/null || true)
+  if [ "$n" -eq 1 ]; then mkdir -p run; echo "$found" >run/chrome.pid; fi
+  return 0
+}
+
+# pid_live FILE NAME: Live PID rule - digits, kill -0, and the command line is this stack's own NAME service.
+pid_live() {
+  local pid cmd digits='^[0-9]+$'
+  [ -e "$1" ] || return 1
+  pid=$(cat "$1" 2>/dev/null || true)
+  [[ $pid =~ $digits ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  cmd=$(ps -p "$pid" -o command= 2>/dev/null || true)
+  case $2 in
+    openwebui) case $cmd in *"$OPENWEBUI_BIN serve"*) return 0 ;; esac ;;
+    docling) case $cmd in *"$DOCLING_BIN run --host 127.0.0.1 --port 8070"*) return 0 ;; esac ;;
+    searxng) case $cmd in *"$SEARXNG_PY -P -m searx.webapp"*) return 0 ;; esac ;;
+    chrome) chrome_cmd_ok "$cmd" && return 0 ;;
+    browser) case $cmd in *"$NODE_BIN $PW_CLI --host 127.0.0.1 --port 8062"*) return 0 ;; esac ;;
+    watcher) case $cmd in *"$STACK_HOME/stack _watch"*) return 0 ;; esac ;;
+  esac
+  return 1
+}
+
+# listen_addrs PORT: print each non-loopback address listening on TCP PORT, one per line.
+listen_addrs() {
+  local out line addr
+  out=$(lsof -nP -iTCP:"$1" -sTCP:LISTEN 2>/dev/null || true)
+  while IFS= read -r line; do
+    case $line in COMMAND*|"") continue ;; esac
+    addr=${line% (LISTEN)*}
+    addr=${addr##* }
+    case $addr in 127.0.0.1:"$1"|"[::1]:$1") ;; *) echo "$addr" ;; esac
+  done <<<"$out"
+}
+
+# need_free_port PORT: refuse to start if anything already listens on PORT.
+need_free_port() {
+  local cmdname lpid
+  read -r cmdname lpid <<<"$(lsof -nP -iTCP:"$1" -sTCP:LISTEN 2>/dev/null | awk '$1 != "COMMAND" {print $1, $2; exit}' || true)"
+  [ -z "${lpid:-}" ] || die "port $1 in use by $cmdname (PID $lpid) — stop it with: kill $lpid"
+}
+
+# CLEAN_ENV: command prefix that starts a child with nothing from this shell except these variables.
+CLEAN_ENV=(env -i HOME="$HOME" PATH=/usr/bin:/bin TMPDIR="${TMPDIR:-/tmp}" ANONYMIZED_TELEMETRY=False HF_HUB_DISABLE_TELEMETRY=1
+  NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost)
+
+# spawn NAME CMD...: launch CMD in a clean environment (nothing from this shell reaches it), log to logs/NAME.log, pid to run/NAME.pid.
+spawn() {
+  local name=$1
+  shift
+  "${CLEAN_ENV[@]}" nohup "$@" >>"logs/$name.log" 2>&1 &
+  echo $! >"run/$name.pid"
+}
+
+# check_env: refuse a .env that could send data off the laptop or switch privacy settings off.
+check_env() {
+  local v val entry list
+  [ "$(stat -f %Lp .env)" = 600 ] || die ".env must be mode 600 (chmod 600 .env)"
+  if LC_ALL=C grep -q $'\r' .env; then die ".env has Windows line endings (CRLF)"; fi
+  # the secret is checked inside the clean shell and never enters this script's variables
+  env -i /bin/bash -c 'set -a; . ./.env; re="^[0-9a-f]{64}\$"; [[ ${WEBUI_SECRET_KEY:-} =~ $re ]]' \
+    || die "WEBUI_SECRET_KEY missing or malformed"
+  env -i /bin/bash -c 'set -a; . ./.env; re="^[0-9a-f]{64}\$"; [[ ${SEARXNG_SECRET:-} =~ $re ]]' \
+    || die "SEARXNG_SECRET missing or malformed — add one with: printf '\\nSEARXNG_SECRET=%s\\n' \"\$(openssl rand -hex 32)\" >> \"$STACK_HOME/.env\""
+  env -i /bin/bash -c 'set -a; . ./.env; re="^[0-9a-f]{64}\$"; [[ ${DOCLING_API_KEY:-} =~ $re ]]' \
+    || die "DOCLING_API_KEY missing or malformed — add one with: printf '\\nDOCLING_API_KEY=%s\\n' \"\$(openssl rand -hex 32)\" >> \"$STACK_HOME/.env\""
+  list=$(env_get OPENAI_API_BASE_URLS)
+  case $list in ""|\;*|*\;|*\;\;*|*$'\n'*) die "OPENAI_API_BASE_URLS must point at http://127.0.0.1 (got '$list')" ;; esac
+  IFS=';' read -r -a entries <<<"$list"
+  for entry in "${entries[@]}"; do
+    [[ $entry =~ $URL_RE ]] || die "OPENAI_API_BASE_URLS must point at http://127.0.0.1 (got '$list')"
+  done
+  for v in OPENAI_API_BASE_URL RAG_OPENAI_API_BASE_URL; do
+    val=$(env_get "$v")
+    [[ $val =~ $URL_RE ]] || die "$v must point at http://127.0.0.1 (got '$val')"
+  done
+  val=$(env_get OFFLINE_MODE)
+  [ "$val" = True ] || die "OFFLINE_MODE must be 'True' (got '$val')"
+  val=$(env_get CORS_ALLOW_ORIGIN)
+  [ "$val" = "http://127.0.0.1:8060;http://localhost:8060" ] \
+    || die "CORS_ALLOW_ORIGIN must be 'http://127.0.0.1:8060;http://localhost:8060' (got '$val')"
+  val=$(env_get DATA_DIR); [ -n "$val" ] || die "DATA_DIR must be set in .env"
+  for v in DATABASE_URL DATABASE_TYPE; do [ -z "$(env_get "$v")" ] || die "$v must not be set in .env (the stack checks only DATA_DIR/webui.db)"; done
+  val=$(env_get RAG_RERANKING_MODEL_TRUST_REMOTE_CODE)
+  [ "$val" = False ] || die "RAG_RERANKING_MODEL_TRUST_REMOTE_CODE must be 'False' (got '$val')"
+  val=$(env_get CONTENT_EXTRACTION_ENGINE)
+  case $val in
+    ""|docling|tika) ;;
+    *) die "CONTENT_EXTRACTION_ENGINE must be 'docling' or empty (got '$val')" ;;
+  esac
+  # the engine's URL matters only while that engine is selected
+  case $val in docling) v=DOCLING_SERVER_URL ;; tika) v=TIKA_SERVER_URL ;; *) v= ;; esac
+  if [ -n "$v" ]; then
+    val=$(env_get "$v")
+    [[ $val =~ $URL_RE ]] || die "$v must point at http://127.0.0.1 (got '$val')"
+  fi
+  val=$(env_get RAG_EMBEDDING_ENGINE)
+  [ "$val" = openai ] || die "RAG_EMBEDDING_ENGINE must be 'openai' (got '$val')"
+  val=$(env_get RAG_RERANKING_ENGINE)
+  [ -z "$val" ] || die "RAG_RERANKING_ENGINE must be empty (got '$val')"
+  val=$(env_get WEB_SEARCH_ENGINE)
+  case $val in ""|searxng) ;; *) die "WEB_SEARCH_ENGINE must be 'searxng' or empty (got '$val')" ;; esac
+  val=$(env_get WEB_LOADER_ENGINE)
+  case $val in ""|safe_web) ;; *) die "WEB_LOADER_ENGINE must be 'safe_web' or empty (got '$val')" ;; esac
+  val=$(env_get SEARXNG_QUERY_URL)
+  [ -z "$val" ] || [[ $val =~ $URL_RE ]] || die "SEARXNG_QUERY_URL must point at http://127.0.0.1 (got '$val')"
+  for v in ENABLE_LOCAL_WEB_FETCH ENABLE_RAG_LOCAL_WEB_FETCH; do
+    val=$(env_get "$v")
+    [ "$(printf %s "$val" | tr '[:upper:]' '[:lower:]')" != true ] || die "$v must not be 'true' (got '$val')"
+  done
+  # these seed Open WebUI's global defaults (models.default_metadata, ui.default_interface_settings) on a fresh DATA_DIR
+  for v in DEFAULT_MODEL_METADATA DEFAULT_INTERFACE_SETTINGS; do
+    [ -z "$(env_get "$v")" ] || die "$v must not be set in .env (set defaults in Admin)"
+  done
+  # seeds tool_server.connections whenever the DB has no such row (fresh DATA_DIR, or never saved), bypassing the checks on tool servers
+  [ -z "$(env_get TOOL_SERVER_CONNECTIONS)" ] || die "TOOL_SERVER_CONNECTIONS must not be set in .env (add tool servers in Admin)"
+}
+
+# db_ro SQL: print the rows of SQL read-only from webui.db (-separator ' '); return 1 if the DB can't be read, 0 with no output if it doesn't exist.
+db_ro() {
+  local db rows target
+  db=$(env_get DATA_DIR) || return 1; [ -n "$db" ] || return 1; db="$db/webui.db"
+  [ -e "$db" ] || return 0
+  # WAL: a stopped Open WebUI leaves no -wal/-shm, so a read-only open fails; retry immutable only when no WAL content could be missed.
+  for target in "$db" "file:$db?immutable=1"; do
+    if rows=$(/usr/bin/sqlite3 -readonly -separator ' ' -cmd '.timeout 2000' "$target" "$1" 2>/dev/null); then
+      printf '%s\n' "$rows"
+      return 0
+    fi
+    [ ! -s "$db-wal" ] || break
+  done
+  return 1
+}
+
+# purge_run: run purge.py with the .env settings in a clean environment (prints its stdout; exit code is purge.py's).
+purge_run() {
+  "${CLEAN_ENV[@]}" FROM_INIT_PY=true /bin/bash -c 'set -a; . ./.env; set +a; unset SEARXNG_SECRET DOCLING_API_KEY; exec "$0" -I purge.py' "$(dirname "$OPENWEBUI_BIN")/python"
+}
+
+# db_offbox: print one problem sentence per line for each Open WebUI setting (in webui.db) that could send data off the laptop or switch web search on; return 1 if the DB can't be read.
+# ponytail: checked: chat/embedding/Docling/Tika/reranking engines and URLs, the web search engine, its SearXNG URL and the page loader, per-model and per-account Web Search defaults, and the two global defaults; tool servers (loopback URL/path, no cookie forwarding, browser server on 8062 limited to BROWSER_TOOLS, no tool server on by default per model/account/global default). Not checked: Ollama, image generation, audio, tether/machines, and access_grants (who may use a tool server: empty = admin-only, and the owner is the only account).
+db_offbox() {
+  local rows line s sql id tj i v p f e rest
+  local -a filt browser
+  tj="from config c, json_each(case when json_valid(c.value, 2) and json_type(c.value) = 'array' then c.value else '[]' end) j
+        where c.key = 'tool_server.connections' and j.type = 'object'"
+  sql="select key, value from config
+        where key in ('openai.api_base_urls', 'rag.openai.api_base_url')
+           or (key = 'rag.tika_server_url'
+               and (select value from config where key = 'rag.content_extraction_engine') = '\"tika\"')
+           or (key = 'rag.docling_server_url'
+               and (select value from config where key = 'rag.content_extraction_engine') = '\"docling\"')
+           or (key = 'rag.content_extraction_engine' and value not in ('\"\"', '\"tika\"', '\"docling\"'))
+           or (key = 'rag.reranking_engine' and value <> '\"\"')
+           or (key = 'rag.embedding_engine' and value <> '\"openai\"')
+           or (key = 'web.search.engine' and value not in ('\"\"', '\"searxng\"'))
+           or (key = 'web.search.searxng_query_url'
+               and (select value from config where key = 'web.search.engine') = '\"searxng\"')
+           or (key = 'web.loader.engine' and value not in ('\"\"', '\"safe_web\"'))
+        union all select 'model', id from model
+          where exists (select 1 from json_each(case when json_valid(meta, 2) then meta else '{}' end, '\$.defaultFeatureIds')
+                        where value = 'web_search')
+        union all select 'user', 1
+          where exists (select 1 from user
+                        where json_extract(case when json_valid(settings, 2) then settings else '{}' end, '\$.ui.webSearch') = 'always')
+        union all select 'model_default', 1 from config c where c.key = 'models.default_metadata'
+          and exists (select 1 from json_each(case when json_valid(c.value, 2) then c.value else '{}' end, '\$.defaultFeatureIds') j where j.value = 'web_search')
+        union all select 'user_default', 1 from config where key = 'ui.default_interface_settings'
+          and json_extract(case when json_valid(value, 2) then value else '{}' end, '\$.webSearch') = 'always'
+        union all select 'tool_url', j.key || ' ' || json_quote(coalesce(json_extract(j.value, '\$.url'), '')) $tj
+        union all select 'tool_spec', j.key || ' ' || json_quote(coalesce(json_extract(j.value, '\$.url'), '')) $tj
+          and coalesce(json_extract(j.value, '\$.spec_type'), 'url') <> 'url'
+        union all select 'tool_path', j.key || ' ' || json_quote(json_extract(j.value, '\$.path')) $tj
+          and json_extract(j.value, '\$.path') like '%://%'
+        union all select 'tool_cookies', j.key || ' ' || json_quote(coalesce(json_extract(j.value, '\$.url'), '')) $tj
+          and coalesce(json_extract(j.value, '\$.forward_cookies'), 0) not in (0)
+        union all select 'tool_filter', j.key || ' ' || json_quote(case json_type(j.value, '\$.config.function_name_filter_list')
+            when 'array' then coalesce((select group_concat(f.value, ',') from json_each(j.value, '\$.config.function_name_filter_list') f), '')
+            else coalesce(json_extract(j.value, '\$.config.function_name_filter_list'), '') end) $tj
+        union all select 'model_tools', id from model
+          where exists (select 1 from json_each(case when json_valid(meta, 2) then meta else '{}' end, '\$.toolIds') where value like 'server:%')
+        union all select 'model_tools_default', 1 from config c where c.key = 'models.default_metadata'
+          and exists (select 1 from json_each(case when json_valid(c.value, 2) then c.value else '{}' end, '\$.toolIds') t where t.value like 'server:%')
+        union all select 'user_tools', 1
+          where exists (select 1 from user u, json_each(case when json_valid(u.settings, 2) then u.settings else '{}' end, '\$.ui.tools') t where t.value like 'server:%')
+        union all select 'user_tools_default', 1 from config c where c.key = 'ui.default_interface_settings'
+          and exists (select 1 from json_each(case when json_valid(c.value, 2) then c.value else '{}' end, '\$.tools') t where t.value like 'server:%')
+        union all select 'dup_config', c.key from config c
+          where c.key in ('tool_server.connections', 'models.default_metadata', 'ui.default_interface_settings') and json_valid(c.value, 2)
+          and exists (select 1 from json_tree(c.value) group by parent, key having count(*) > 1)
+        union all select 'dup_model', id from model
+          where json_valid(meta, 2) and exists (select 1 from json_tree(meta) group by parent, key having count(*) > 1)
+        union all select 'dup_user', 1 from user
+          where json_valid(settings, 2) and exists (select 1 from json_tree(settings) group by parent, key having count(*) > 1);"
+  rows=$(db_ro "$sql") || return 1
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    id=${line#* }
+    case ${line%% *} in
+      model) echo "model $id has Web Search on by default — untick it in Admin → Models → $id → Default Features (if it isn't listed, start that model's server first)"; continue ;;
+      user) echo "an account has Web Search set to Always — set it back to Default in Settings → Interface"; continue ;;
+      model_default) echo "Open WebUI's default model settings have Web Search on by default — untick it in Admin → Settings → Models"; continue ;;
+      user_default) echo "Open WebUI's default interface settings set Web Search to Always — set it to Default"; continue ;;
+      model_tools) echo "model $id has a tool server on by default — remove it in Admin → Models → $id → Tools"; continue ;;
+      model_tools_default) echo "Open WebUI's default model settings turn a tool server on by default — remove it in Admin → Settings → Models"; continue ;;
+      user_tools) echo "an account turns a tool server on by default — clear it in Settings"; continue ;;
+      user_tools_default) echo "Open WebUI's default interface settings turn a tool server on by default — clear it in Admin"; continue ;;
+      dup_config) echo "Open WebUI setting $id has a duplicated JSON key — re-save it in Admin"; continue ;;
+      dup_model) echo "model $id has a duplicated JSON key — re-save it in Admin"; continue ;;
+      dup_user) echo "an account has a duplicated JSON key — re-save its settings"; continue ;;
+      tool_url|tool_path|tool_cookies|tool_filter|tool_spec)
+        # id = "<connection index> <json-quoted value>"; json_quote leaves only objects/numbers unquoted, and those fail the matches below
+        i=${id%% *}; v=${id#* }
+        case $v in \"*\") v=${v#\"}; v=${v%\"} ;; esac
+        case ${line%% *} in
+          tool_url|tool_path)
+            if [[ $v =~ $URL_RE && $v != *\\* ]]; then
+              p=${v#http://127.0.0.1:}; p=${p%%/*}
+              [ $((10#$p)) -ne 8062 ] || browser[$i]=1
+            else echo "tool server ${v:-(empty)} points off this laptop — fix it in Admin → Settings → External Tools"; fi ;;
+          tool_spec) echo "tool server ${v:-(empty)} uses a pasted OpenAPI spec — use a spec URL instead (Admin → Settings → External Tools)" ;;
+          tool_cookies) echo "tool server ${v:-(empty)} forwards your Open WebUI cookies — switch it off in Admin → Settings → External Tools" ;;
+          tool_filter) filt[$i]=$v ;;
+        esac
+        continue ;;
+    esac
+    while IFS= read -r s; do
+      [ -n "$s" ] || continue
+      s=${s#\"}; s=${s%\"}
+      [[ $s =~ $URL_RE ]] || { echo "Open WebUI setting ${line%% *} points off this laptop ($id) — fix it in Admin settings"; break; }
+    done <<<"$(printf '%s\n' "$id" | grep -o '"[^"]*"' || true)"
+  done <<<"$rows"
+  # the browser server (8062) may expose only BROWSER_TOOLS: an empty list allows everything, and Open WebUI drops blank entries
+  for i in ${browser[@]+"${!browser[@]}"}; do
+    f=${filt[$i]-}; rest="$f,"
+    [[ -n $f && $f != *\\* ]] || rest=bad
+    while [ -n "$rest" ] && [ "$rest" != bad ]; do
+      e=${rest%%,*}; rest=${rest#*,}
+      e=${e#"${e%%[![:space:]]*}"}; e=${e%"${e##*[![:space:]]}"}
+      case ,$BROWSER_TOOLS, in *,"$e",*) ;; *) rest=bad ;; esac
+    done
+    [ "$rest" != bad ] || echo "the browser tool server (8062) must allow only the 20 safe tools — set its function filter list as in README (Live browser)"
+  done
+  return 0
+}
+
+# tika_warning: Tika no longer runs; a saved Tika engine only warns, so the owner can switch over in Admin.
+tika_warning() {
+  [ -z "$(db_ro "select 1 from config where key = 'rag.content_extraction_engine' and value = '\"tika\"'" || true)" ] || echo "WARNING: documents engine is still Tika, which no longer runs — switch to Docling in Admin → Documents (README: Documents)"
+}
+
+lms_up() { curl -q -sf -m 2 --noproxy '*' "$LMS_URL" >/dev/null; }
+
+# lms_ensure: start LM Studio's server if it is down, refuse a non-loopback listener, load the embedding model if missing.
+# Explicit || die: errexit is off inside the watcher's $( ( … ) ) || true.
+lms_ensure() {
+  local ps_out bad t0=$SECONDS
+  if ! lms_up; then
+    lms server start --port 1234 --bind 127.0.0.1 >/dev/null || die "lms server start failed"
+    until lms_up; do
+      [ $((SECONDS - t0)) -lt "$STACK_WAIT_SECS" ] || die "LM Studio server did not answer on 1234"
+      sleep 1
+    done
+    echo "LM Studio server started"
+  fi
+  bad=$(listen_addrs 1234); bad=${bad%%$'\n'*}
+  [ -z "$bad" ] || die "LM Studio listens beyond this laptop ($bad) — set it to localhost in LM Studio"
+  ps_out=$(lms ps) || die "lms ps failed"
+  case $ps_out in
+    *"$EMB"*) ;;
+    *) lms load "$EMB" -y >/dev/null || die "lms load failed"; echo "embedding model loaded" ;;
+  esac
+}
+
+# cmd_watch: loop forever; each WATCH_SECS, if LM Studio is open (and Bionic is not), run lms_ensure and log what it did to logs/watcher.log.
+# ponytail: a stop mid-tick can leave that tick's subshell running until its lms calls return (at most STACK_WAIT_SECS + one model load); harmless. If the app quits between the pgrep gate and an lms call, lms could reopen it — accepted, the window is seconds.
+cmd_watch() {
+  local sp= out line
+  mkdir -p logs
+  trap 'kill "${sp:-}" 2>/dev/null || true; exit 0' TERM
+  while :; do
+    sleep "$WATCH_SECS" & sp=$!
+    wait "$sp" || true
+    sp=
+    pgrep -x "LM Studio" >/dev/null && ! pgrep -x Bionic >/dev/null || continue
+    out=$( (lms_ensure) 2>/dev/null ) || true
+    while IFS= read -r line; do
+      [ -z "$line" ] || echo "$(date '+%F %T') $line" >>logs/watcher.log
+    done <<<"$out"
+  done
+}
+
+cmd_start() {
+  local bad need_docling=1 need_searx=1 need_chrome=1 need_browser=1 need_ow=1 need_watch=1 port name spawned= rc out
+  if pgrep -x Bionic >/dev/null; then die "quit Bionic first"; fi
+  [ -e .env ] || die "run ./stack init first"
+  mkdir -p logs run
+  check_env
+  bad=$(db_offbox) || die "cannot read Open WebUI settings"
+  [ -z "$bad" ] || die "${bad%%$'\n'*}"
+  tika_warning
+  [ -x "$DOCLING_BIN" ] && [ -d docling/models ] || die "Docling not installed — see README (Documents)"
+  grep -qxF "$DOCLING_MARKER" "$OW_LOADER" 2>/dev/null && grep -qxF "$DOCLING_MARKER" "$OW_RETRIEVAL" 2>/dev/null || die "Open WebUI's Docling page patch is missing — see README (Documents)"
+  [ -x "$SEARXNG_PY" ] && [ -r searxng/settings.yml ] || die "SearXNG not installed — see README (Web search)"
+  [ -x "$NODE_BIN" ] && [ -r "$PW_CLI" ] && [ -x "$CHROME_BIN" ] || die "browser not installed — see README (Live browser)"
+  lms_ensure
+  for port in 8888 8062 8063 8070; do
+    bad=$(listen_addrs "$port"); bad=${bad%%$'\n'*}
+    [ -z "$bad" ] || die "port $port listens beyond this laptop ($bad) — stop that program first"
+  done
+  if pid_live run/docling.pid docling; then echo "docling already running"; need_docling=0; fi
+  if pid_live run/searxng.pid searxng; then echo "searxng already running"; need_searx=0; fi
+  chrome_adopt
+  if pid_live run/chrome.pid chrome; then echo "chrome already running"; need_chrome=0; fi
+  if pid_live run/browser.pid browser; then echo "browser already running"; need_browser=0; fi
+  if pid_live run/openwebui.pid openwebui; then echo "openwebui already running"; need_ow=0; fi
+  if pid_live run/watcher.pid watcher; then echo "watcher already running"; need_watch=0; fi
+  # check every needed port before spawning anything
+  [ "$need_docling" -eq 0 ] || need_free_port 8070
+  [ "$need_searx" -eq 0 ] || need_free_port 8888
+  [ "$need_chrome" -eq 0 ] || need_free_port 8063
+  [ "$need_browser" -eq 0 ] || need_free_port 8062
+  [ "$need_ow" -eq 0 ] || need_free_port 8060
+  if [ "$need_docling" -eq 1 ]; then
+    rm -rf docling/scratch; mkdir -p docling/scratch/tmp; chmod 700 docling/scratch docling/scratch/tmp
+    # cwd is docling/, never STACK_HOME: docling-serve reads .env from its cwd
+    spawn docling /bin/bash -c '. ./.env; export DOCLING_SERVE_API_KEY="$DOCLING_API_KEY" DOCLING_SERVE_ARTIFACTS_PATH="$1/docling/models" DOCLING_SERVE_SCRATCH_PATH="$1/docling/scratch" TMPDIR="$1/docling/scratch/tmp" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 DOCLING_SERVE_ENABLE_UI=false DOCLING_SERVE_ENABLE_REMOTE_SERVICES=false DOCLING_SERVE_ENABLE_CALLBACKS=false DOCLING_SERVE_LOG_LEVEL=WARNING DOCLING_SERVE_CORS_ORIGINS="[\"http://127.0.0.1:8060\"]"; cd "$1/docling" && exec "$0" run --host 127.0.0.1 --port 8070' "$DOCLING_BIN" "$STACK_HOME"
+    spawned="$spawned docling"
+  fi
+  if [ "$need_searx" -eq 1 ]; then
+    spawn searxng /bin/bash -c '. ./.env; export SEARXNG_SECRET SEARXNG_SETTINGS_PATH="$1" SEARXNG_BIND_ADDRESS=127.0.0.1 SEARXNG_PORT=8888 FLASK_SKIP_DOTENV=1; exec "$0" -P -m searx.webapp' "$SEARXNG_PY" "$STACK_HOME/searxng/settings.yml"
+    spawned="$spawned searxng"
+  fi
+  if [ "$need_chrome" -eq 1 ] || [ "$need_browser" -eq 1 ]; then mkdir -p browser/profile browser/out; chmod 700 browser/profile browser/out; fi
+  if [ "$need_chrome" -eq 1 ]; then
+    spawn chrome "$CHROME_BIN" --user-data-dir="$STACK_HOME/browser/profile" --remote-debugging-address=127.0.0.1 --remote-debugging-port=8063 --no-first-run --no-default-browser-check about:blank
+    spawned="$spawned chrome"
+  fi
+  if [ "$need_browser" -eq 1 ]; then
+    spawn browser /bin/bash -c 'cd "$1" && shift && exec "$0" "$@"' "$NODE_BIN" "$STACK_HOME/browser/out" "$PW_CLI" --host 127.0.0.1 --port 8062 --cdp-endpoint http://127.0.0.1:8063 --output-dir "$STACK_HOME/browser/out" --image-responses omit
+    spawned="$spawned browser"
+  fi
+  if [ "$need_ow" -eq 1 ]; then
+    rc=0; out=$(purge_run) || rc=$?
+    [ -z "$out" ] || echo "$out"
+    [ "$rc" -eq 0 ] || echo "WARNING: file cleanup failed, see logs/purge.log"
+    spawn openwebui /bin/bash -c 'set -a; . ./.env; set +a; unset SEARXNG_SECRET; exec "$0" serve --host 127.0.0.1 --port 8060' "$OPENWEBUI_BIN"
+    spawned="$spawned openwebui"
+  fi
+  if [ "$need_watch" -eq 1 ]; then
+    nohup "$STACK_HOME/stack" _watch >>logs/watcher.log 2>&1 &
+    echo $! >run/watcher.pid
+    spawned="$spawned watcher"
+  fi
+  [ -n "$spawned" ] || return 0
+  sleep 2
+  for name in $spawned; do
+    if ! pid_live "run/$name.pid" "$name"; then
+      echo "$name exited at start:"
+      tail -n 20 "logs/$name.log"
+      rm -f "run/$name.pid"
+      exit 1
+    fi
+  done
+  if [ "$need_ow" -eq 1 ]; then echo "openwebui starting — first start can take a few minutes; check ./stack status"; fi
+}
+
+cmd_stop() {
+  local f pid n name
+  chrome_adopt
+  for f in run/*.pid; do
+    [ -e "$f" ] || continue
+    name=${f##*/}; name=${name%.pid}
+    if pid_live "$f" "$name"; then
+      pid=$(cat "$f")
+      kill "$pid" 2>/dev/null || true
+      n=100
+      while kill -0 "$pid" 2>/dev/null && [ "$n" -gt 0 ]; do sleep 0.1; n=$((n - 1)); done
+      if kill -0 "$pid" 2>/dev/null; then kill -9 "$pid" 2>/dev/null || true; fi
+    fi
+    rm -f "$f"
+  done
+  rm -rf docling/scratch
+}
+
+cmd_status() {
+  local ow=down dl=down sx=down ch=down br=down w=down emb detail lstate ps_out addr pair bad line
+  chrome_adopt
+  if pid_live run/openwebui.pid openwebui; then
+    ow=starting
+    if curl -q -sf -m 2 --noproxy '*' http://127.0.0.1:8060/health >/dev/null; then ow=up; fi
+  fi
+  printf '%-10s %-8s %s\n' openwebui "$ow" 127.0.0.1:8060
+  if pid_live run/docling.pid docling; then
+    dl=starting
+    if curl -q -sf -m 2 --noproxy '*' http://127.0.0.1:8070/health >/dev/null; then dl=up; fi
+  fi
+  printf '%-10s %-8s %s\n' docling "$dl" 127.0.0.1:8070
+  if pid_live run/searxng.pid searxng; then
+    sx=starting
+    if curl -q -sf -m 2 --noproxy '*' http://127.0.0.1:8888/healthz >/dev/null; then sx=up; fi
+  fi
+  printf '%-10s %-8s %s\n' searxng "$sx" 127.0.0.1:8888
+  if pid_live run/chrome.pid chrome; then
+    ch=starting
+    if curl -q -sf -m 2 --noproxy '*' http://127.0.0.1:8063/json/version >/dev/null; then ch=up; fi
+  fi
+  printf '%-10s %-8s %s\n' chrome "$ch" "127.0.0.1:8063 (browser window)"
+  if pid_live run/browser.pid browser; then
+    br=starting
+    # any HTTP answer counts as up; the MCP endpoint rejects a bare GET
+    if curl -q -s -o /dev/null -m 2 --noproxy '*' http://127.0.0.1:8062/mcp; then br=up; fi
+  fi
+  printf '%-10s %-8s %s\n' browser "$br" 127.0.0.1:8062
+  if pid_live run/watcher.pid watcher; then w=up; fi
+  printf '%-10s %-8s %s\n' watcher "$w" "re-loads the embedding model if LM Studio drops it (every ${WATCH_SECS}s)"
+  emb=unknown detail= lstate=down
+  if lms_up; then
+    lstate=up
+    ps_out=$(lms ps 2>/dev/null || true)
+    case $ps_out in *"$EMB"*) emb=loaded detail=$EMB ;; *) emb=missing detail="run ./stack start to load it" ;; esac
+  fi
+  printf '%-10s %-8s %s\n' lmstudio "$lstate" 127.0.0.1:1234
+  for pair in splash:8050 bonsai:8051; do
+    if curl -q -sf -m 2 --noproxy '*' "http://127.0.0.1:${pair#*:}/v1/models" >/dev/null; then ow=up; else ow=down; fi
+    printf '%-10s %-8s %s\n' "${pair%:*}" "$ow" "127.0.0.1:${pair#*:} (not managed by stack)"
+  done
+  printf '%-10s %-8s %s\n' embedding "$emb" "$detail"
+  for pair in openwebui:8060 docling:8070 searxng:8888 chrome:8063 browser:8062 lmstudio:1234 splash:8050 bonsai:8051; do
+    while IFS= read -r addr; do
+      [ -z "$addr" ] || echo "WARNING: ${pair%:*} listens beyond this laptop ($addr)"
+    done <<<"$(listen_addrs "${pair#*:}")"
+  done
+  if [ -e .env ]; then
+    if bad=$(db_offbox); then
+      while IFS= read -r line; do
+        [ -z "$line" ] || echo "WARNING: $line"
+      done <<<"$bad"
+    else
+      echo "WARNING: cannot read Open WebUI settings"
+    fi
+    tika_warning
+  fi
+  if [ -e .env ] && line=$(db_ro "select count(*), printf('%.1f', coalesce(sum(size),0)/1048576.0) from ($(cat unused-files.sql 2>/dev/null))" 2>/dev/null); then
+    case $line in [1-9]*) echo "note: ${line% *} unused files (${line#* } MB) will be removed at the next ./stack start" ;; esac
+  fi
+  if pgrep -x Bionic >/dev/null; then echo "WARNING: Bionic is running — it fights LM Studio for the engine; quit it"; fi
+}
+
+cmd_purge() {
+  local rc=0 out
+  [ -e .env ] || die "run ./stack init first"
+  mkdir -p logs
+  check_env
+  if pid_live run/openwebui.pid openwebui || [ -n "$(lsof -nP -iTCP:8060 -sTCP:LISTEN -t 2>/dev/null)" ]; then
+    die "Open WebUI is running — stop it first: ./stack stop"
+  fi
+  out=$(purge_run) || rc=$?
+  [ -z "$out" ] || echo "$out"
+  [ "$rc" -eq 0 ] || die "file cleanup failed, see logs/purge.log"
+}
+
+cmd_logs() {
+  case "${1:-}" in
+    openwebui|docling|searxng|chrome|browser|watcher|purge) tail -n 100 "logs/$1.log" ;;
+    *) usage ;;
+  esac
+}
+
+# start and purge run under a kernel lock so two cannot overlap; lockf frees it when the command exits (background children don't keep it).
+case "${1:-}" in
+  start|purge)
+    if [ -z "${STACK_LOCKED:-}" ]; then
+      mkdir -p run
+      rc=0
+      STACK_LOCKED=1 /usr/bin/lockf -k -s -t 0 run/stack.lock "$STACK_HOME/stack" "$1" || rc=$?
+      [ "$rc" -ne 75 ] || die "another ./stack start or purge is running"
+      exit "$rc"
+    fi ;;
+esac
+
+case "${1:-}" in
+  init) cmd_init ;;
+  start) cmd_start ;;
+  stop) cmd_stop ;;
+  status) cmd_status ;;
+  purge) cmd_purge ;;
+  logs) cmd_logs "${2:-}" ;;
+  _watch) cmd_watch ;;
+  *) usage ;;
+esac

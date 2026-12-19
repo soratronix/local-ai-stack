@@ -1,0 +1,4 @@
+#!/bin/bash
+echo "searxng-python $*" >>"$HOME/fake.log"
+env >"$HOME/fake_searxng.env.tmp"; mv "$HOME/fake_searxng.env.tmp" "$HOME/fake_searxng.env"
+exec -a "$0 $*" sleep 300

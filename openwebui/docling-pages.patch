@@ -1,0 +1,133 @@
+--- a/open_webui/retrieval/loaders/main.py
++++ b/open_webui/retrieval/loaders/main.py
+@@ -244,8 +244,83 @@
+             return [Document(page_content=text, metadata=headers)]
+         else:
+             raise Exception(f'Error calling Tika: {r.reason}')
++
++
++# local-ai-stack: docling-pages
++def docling_pages(json_content: dict) -> list[tuple[int | None, str]]:
++    """Text per page from Docling's JSON: [(page_index_0_based, text), ...] plus at most one (None, text)."""
++    seen, pieces = set(), []  # pieces: (page_no | None, sheet name | None, text)
++
++    def cut(text, prov):
++        """[(page_no, part)] when every charspan can be trusted, else None (the item then stays unpaged)"""
++        end, parts = 0, []
++        for e in prov:
++            page, span = e.get('page_no'), e.get('charspan')
++            if type(page) is not int or page < 1 or not isinstance(span, (list, tuple)) or len(span) != 2:
++                return None
++            a, b = span
++            if type(a) is not int or type(b) is not int or not end <= a <= b <= len(text) or text[end:a].strip():
++                return None
++            parts.append((page, text[a:b].strip()))
++            end = b
++        return None if text[end:].strip() else [x for x in parts if x[1]]
++
++    def piece(node, sheet, text, split=False):
++        prov = node.get('prov') or []
++        pages = {p.get('page_no') for p in prov}
++        if text and text.strip():
++            parts = cut(text, prov) if split and len(pages) > 1 else None  # Docling merges a paragraph across a page break
++            if parts:
++                pieces.extend((page, sheet, t) for page, t in parts)
++            else:
++                pieces.append((pages.pop() if len(pages) == 1 else None, sheet, text.strip()))
++
++    def walk(children, sheet):
++        for child in children or []:
++            r = child.get('$ref', '')
++            if r in seen:
++                continue
++            seen.add(r)
++            try:
++                _, coll, i = r.split('/')
++                node = json_content[coll][int(i)]
++            except (ValueError, KeyError, IndexError):
++                continue
++            layer = node.get('content_layer')
++            if layer is not None and layer not in ('body', 'notes'):
++                continue
++            s = node.get('name') if node.get('label') == 'sheet' else sheet
++            if coll == 'tables':
++                walk(node.get('captions'), s)
++                grid = (node.get('data') or {}).get('grid') or []
++                rows = [
++                    '| ' + ' | '.join(str((c or {}).get('text', '')).replace('|', '\\|').replace('\n', ' ') for c in row) + ' |'
++                    for row in grid
++                ]
++                if rows:  # ponytail: rich cells ignored — grid drops their ref on export, and pdf/pptx never make them; xlsx makes them only for image cells, which carry no text
++                    rows.insert(1, '|' + '---|' * len(grid[0]))
++                piece(node, s, '\n'.join(rows))
++                walk(node.get('footnotes'), s)
++                continue
++            text = node.get('text')
++            if layer == 'notes':  # speaker notes carry their slide's prov; reviewer comments carry none: skipped
++                text = f'Notes: {text}' if text and node.get('prov') else None
++            piece(node, s, text, layer != 'notes')
++            walk(node.get('children'), s)
+ 
++    walk((json_content.get('body') or {}).get('children'), None)
++    by_page, unpaged = {}, []
++    for page, sheet, text in pieces:
++        if page is None:
++            unpaged.append(text)
++        else:
++            by_page.setdefault(page, ([], sheet))[0].append(text)
++    if not by_page:
++        return []
++    out = [(p - 1, (f'Sheet: {s}\n\n' if s else '') + '\n\n'.join(t)) for p, (t, s) in sorted(by_page.items())]
++    return out + ([(None, '\n\n'.join(unpaged))] if unpaged else [])
+ 
++
+ class DoclingLoader:
+     def __init__(self, url, api_key=None, file_path=None, mime_type=None, params=None):
+         self.url = url.rstrip('/')
+@@ -314,28 +389,13 @@
+             text = md_content or '<No text content found>'
+ 
+             metadata = {'Content-Type': self.mime_type} if self.mime_type else {}
+-            if page_break_marker in md_content:
+-                pages = md_content.split(page_break_marker)
+-                json_content = document_data.get('json_content') or {}
+-                # Docling only marks page changes, so blank pages leave no break; take page numbers from its JSON
+-                page_indices = sorted(
+-                    {
+-                        item['prov'][0]['page_no'] - 1
+-                        for key in ('texts', 'tables', 'pictures', 'key_value_items', 'form_items')
+-                        for item in json_content.get(key, [])
+-                        if item.get('content_layer') == 'body' and item.get('prov')
+-                    }
+-                )
+-                if len(page_indices) != len(pages):
+-                    page_indices = range(len(pages))
+-                documents = [
+-                    Document(page_content=page.strip(), metadata={**metadata, 'page': page_idx})
+-                    for page_idx, page in zip(page_indices, pages)
+-                    if page.strip()
++            pages = docling_pages(document_data.get('json_content') or {})
++            if pages:
++                log.debug('Docling extracted text: %s', text)
++                return [
++                    Document(page_content=t, metadata=metadata if idx is None else {**metadata, 'page': idx})
++                    for idx, t in pages
+                 ]
+-                if documents:
+-                    log.debug('Docling extracted text: %s', text)
+-                    return documents
+ 
+             log.debug('Docling extracted text: %s', text)
+             return [Document(page_content=text, metadata=metadata)]
+--- a/open_webui/routers/retrieval.py
++++ b/open_webui/routers/retrieval.py
+@@ -1246,7 +1246,9 @@
+ # Document process and retrieval
+ 
+ 
++# local-ai-stack: docling-pages
+ def can_merge_chunks(a: Document, b: Document) -> bool:
++    if a.metadata.get('page') != b.metadata.get('page'): return False
+     if a.metadata.get('source') != b.metadata.get('source'):
+         return False
+ 
