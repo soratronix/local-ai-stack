@@ -1,0 +1,6 @@
+#!/bin/bash
+# like docling-serve, but dies right after the first health poll (so only the wait in `start` can catch it, never the 2 s check)
+echo "docling-serve $*" >>"$HOME/fake.log"
+i=0
+while [ ! -e "$HOME/state/polled.8070" ] && [ "$i" -lt 150 ]; do sleep 0.2; i=$((i + 1)); done
+exit 1

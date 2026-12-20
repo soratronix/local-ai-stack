@@ -5,11 +5,15 @@ url=${!#}
 re=':([0-9]+)(/|$)'
 [[ $url =~ $re ]] || exit 7
 port=${BASH_REMATCH[1]}
-if [ "$port" = 1234 ] && [ -e "$HOME/state/ready_after" ]; then
-  n=$(cat "$HOME/state/ready_after")
+: >"$HOME/state/polled.$port"
+# ready_after.PORT (1234 also still reads the old ready_after): that many calls fail, then the port is up
+f="$HOME/state/ready_after.$port"
+if [ "$port" = 1234 ] && [ -e "$HOME/state/ready_after" ]; then f="$HOME/state/ready_after"; fi
+if [ -e "$f" ]; then
+  n=$(cat "$f")
   n=$((n - 1))
-  if [ "$n" -le 0 ]; then rm -f "$HOME/state/ready_after"; : >"$HOME/state/up.1234"
-  else echo "$n" >"$HOME/state/ready_after"; fi
+  if [ "$n" -le 0 ]; then rm -f "$f"; : >"$HOME/state/up.$port"
+  else echo "$n" >"$f"; fi
 fi
 for p in ${FAKE_UP_PORTS:-}; do
   if [ "$p" = "$port" ]; then echo '{}'; exit 0; fi

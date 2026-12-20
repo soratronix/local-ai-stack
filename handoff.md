@@ -1,6 +1,6 @@
 # Handoff — Local Private AI Stack
 
-Last updated: 2026-12-19 (Module 2d built + live-gated, committed `bd3878a` on `main`).
+Last updated: 2026-12-20 (Module 2d.1 built + live-gated, committed `49d8892` on `main`; public copy has 1-3b + 2d).
 
 ## What this is
 A private, local-only AI workspace for analysing **sensitive** pptx / xlsx / pdf files: Open WebUI
@@ -138,9 +138,21 @@ embedding loaded; settings survive `stop && start`) are folded into the Module 2
   slide page-break bug is docling-core#705 (fix PR #708 pending; our patch does not depend on it).
 - Tests: 105 stack, 27 page (`docling/.venv/bin/python -I tests/test_docling_pages.py`, recorded fixtures from
   `tests/fixtures/docling/make_fixtures.py`), 25 purge.
-- Next: follow-up 2d.1 (Fable review fixes, O20-A: `stack` checks the OCR params, patch `-F0` + version pin + upgrade
-  steps, `start` waits for Docling health); decide 2d.2 word-order fix (O24-A); then Module 4 (sandbox).
+- Next (then): 2d.1, done 2026-12-20 (see Module 2d.1); then Module 4 (sandbox).
   Owner may `brew uninstall tika`. Republish the public copy only on the owner's word.
+
+## Module 2d.1 — Docling hardening — built + live-gated 2026-12-20, commit `49d8892`
+- Design `docs/design/02d1-docling-hardening.md` (Fable-reviewed, owner O34-A); plan + review rounds
+  `docs/superpowers/plans/2026-12-19-module2d1-docling-hardening.md`.
+- `start`/`status` warn (never refuse) unless the Docling params (DB `rag.docling_params`, else `.env`) are exactly
+  `{"ocr_engine":"ocrmac","ocr_lang":["ar-SA", ...]}` (+ optional `force_ocr` false): allowlist, strict JSON,
+  NULL-safe, duplicate keys caught (`docling_params_sql`); also warn when the documents engine is empty (no pages).
+- `start` refuses unless site-packages holds exactly `open_webui-0.13.5.dist-info` (`OW_VERSION`, must equal
+  `purge.py`'s pin — a test checks); runs before the patch-marker check. README "Upgrading Open WebUI"; patch with `-F0`.
+- `start` waits for Docling `/health` (`STACK_DOCLING_WAIT_SECS`, default 90): "docling ready" or "still starting".
+- Live gate (owner): restart printed "waiting for docling…" → "docling ready", no warnings, status all up.
+- Tests: 118 stack (~5.5 min), 27 page, 25 purge. Ideas parked: warn when Docling is selected with an empty URL
+  (O35, open); 2d.2 Arabic/English word order (O24-A, decide later).
 
 ## Module 3 — Web search: SearXNG (built + live-gated 2026-12-14)
 - `stack` runs SearXNG on 127.0.0.1:8888 (`searxng/.venv/bin/python -P -m searx.webapp`, settings `searxng/settings.yml`):

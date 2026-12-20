@@ -8,6 +8,8 @@ PATH="$PATH:/usr/sbin:$HOME/.lmstudio/bin"
 command -v lsof >/dev/null || { echo "lsof not found"; exit 1; }
 OPENWEBUI_BIN="${OPENWEBUI_BIN:-$STACK_HOME/openwebui/.venv/bin/open-webui}"
 DOCLING_BIN="${DOCLING_BIN:-$STACK_HOME/docling/.venv/bin/docling-serve}"
+OW_SITE="${OW_SITE:-$STACK_HOME/openwebui/.venv/lib/python3.12/site-packages}"
+OW_VERSION=0.13.5
 OW_LOADER="${OW_LOADER:-$STACK_HOME/openwebui/.venv/lib/python3.12/site-packages/open_webui/retrieval/loaders/main.py}"
 OW_RETRIEVAL="${OW_RETRIEVAL:-$STACK_HOME/openwebui/.venv/lib/python3.12/site-packages/open_webui/routers/retrieval.py}"
 DOCLING_MARKER='# local-ai-stack: docling-pages'
@@ -16,6 +18,7 @@ CHROME_BIN="${CHROME_BIN:-/Applications/Google Chrome.app/Contents/MacOS/Google 
 NODE_BIN="${NODE_BIN:-/opt/homebrew/bin/node}"
 PW_CLI="$STACK_HOME/browser/node_modules/@playwright/mcp/cli.js"
 STACK_WAIT_SECS="${STACK_WAIT_SECS:-60}"
+STACK_DOCLING_WAIT_SECS="${STACK_DOCLING_WAIT_SECS:-90}"
 WATCH_SECS="${STACK_WATCH_SECS:-60}"
 LMS_URL=http://127.0.0.1:1234/v1/models
 URL_RE='^http://127\.0\.0\.1:[0-9]+(/[^[:space:]]*)?$'
@@ -84,6 +87,16 @@ pid_live() {
     watcher) case $cmd in *"$STACK_HOME/stack _watch"*) return 0 ;; esac ;;
   esac
   return 1
+}
+
+# ow_version_problem: print the version message when site-packages does not hold exactly open_webui-$OW_VERSION.dist-info; nothing otherwise.
+ow_version_problem() {
+  local found
+  set -- "$OW_SITE"/open_webui-*.dist-info
+  if [ ! -e "$1" ]; then found=none
+  elif [ $# -gt 1 ]; then found=several
+  else found=${1##*/open_webui-}; found=${found%.dist-info}; fi
+  [ "$found" = "$OW_VERSION" ] || echo "Open WebUI is $found, but the stack and its Docling page patch are made for $OW_VERSION — see README (Upgrading Open WebUI)"
 }
 
 # listen_addrs PORT: print each non-loopback address listening on TCP PORT, one per line.
@@ -314,6 +327,45 @@ tika_warning() {
   [ -z "$(db_ro "select 1 from config where key = 'rag.content_extraction_engine' and value = '\"tika\"'" || true)" ] || echo "WARNING: documents engine is still Tika, which no longer runs — switch to Docling in Admin → Documents (README: Documents)"
 }
 
+# docling_params_sql EXPR: SQL printing the first problem with the Docling params in the SQL text EXPR (a JSON object, or a JSON string holding one), nothing when fine.
+# ponytail: strict json_valid only (json_valid(x, 2) accepts JSON5); every comparison is NULL-safe ("is not"); a key given twice is a problem (SQLite reads the first value, Python the last).
+docling_params_sql() {
+  cat <<EOF
+with raw(v) as (select $1),
+p(v) as (select case when not json_valid(v) then v when json_type(v) = 'text' then json_extract(v, '\$') else v end from raw)
+select case
+  when not json_valid(v) or json_type(v) is not 'object' then 'not a JSON object'
+  when exists (select 1 from json_each(v) group by key having count(*) > 1) then 'duplicated key ' || (select key from json_each(v) group by key having count(*) > 1 limit 1)
+  when exists (select 1 from json_each(v) where key not in ('ocr_engine', 'ocr_lang', 'force_ocr')) then (select key from json_each(v) where key not in ('ocr_engine', 'ocr_lang', 'force_ocr') limit 1) || ' is not allowed'
+  when json_extract(v, '\$.ocr_engine') is not 'ocrmac' then 'ocr_engine must be "ocrmac"'
+  when json_type(v, '\$.ocr_lang') is not 'array' or json_extract(v, '\$.ocr_lang[0]') is not 'ar-SA' then 'ocr_lang must start with "ar-SA"'
+  when json_type(v, '\$.force_ocr') is not null and json_type(v, '\$.force_ocr') is not 'false' then 'force_ocr must be false'
+end from p
+EOF
+}
+
+# docling_params_warn: when documents are read by Docling, warn unless its params are exactly Apple Vision + Arabic first (+ force_ocr off); when the engine is empty, warn there are no page numbers. Never fails (start runs under set -e).
+# Engine and params come from the saved Open WebUI settings if that row exists, else from .env.
+docling_params_warn() {
+  local eng params n sq="'"
+  n=$(db_ro "select count(*) from config where key = 'rag.content_extraction_engine'" 2>/dev/null || true)
+  if [ "$n" = 1 ]; then eng=$(db_ro "select value from config where key = 'rag.content_extraction_engine'" 2>/dev/null || true); eng=${eng#\"}; eng=${eng%\"}
+  else eng=$(env_get CONTENT_EXTRACTION_ENGINE 2>/dev/null || true); fi
+  case $eng in
+    "") echo "WARNING: documents engine is not Docling — citations have no page numbers (README: Documents)"; return 0 ;;
+    docling) ;;
+    *) return 0 ;;
+  esac
+  n=$(db_ro "select count(*) from config where key = 'rag.docling_params'" 2>/dev/null || true)
+  if [ "$n" = 1 ]; then params=$(db_ro "$(docling_params_sql "(select value from config where key = 'rag.docling_params')")" 2>/dev/null || true)
+  else
+    params=$(env_get DOCLING_PARAMS 2>/dev/null || true)
+    params=$(/usr/bin/sqlite3 :memory: "$(docling_params_sql "'${params//$sq/$sq$sq}'")" 2>/dev/null || true)
+  fi
+  [ -z "$params" ] || echo "WARNING: Docling params: $params — use {\"ocr_engine\": \"ocrmac\", \"ocr_lang\": [\"ar-SA\", \"en-US\"]} in Admin → Documents (README: Documents)"
+  return 0
+}
+
 lms_up() { curl -q -sf -m 2 --noproxy '*' "$LMS_URL" >/dev/null; }
 
 # lms_ensure: start LM Studio's server if it is down, refuse a non-loopback listener, load the embedding model if missing.
@@ -355,8 +407,16 @@ cmd_watch() {
   done
 }
 
+# exited_at_start NAME: report that service NAME died right after start (log tail), drop its stale pid file and stop.
+exited_at_start() {
+  echo "$1 exited at start:"
+  tail -n 20 "logs/$1.log"
+  rm -f "run/$1.pid"
+  exit 1
+}
+
 cmd_start() {
-  local bad need_docling=1 need_searx=1 need_chrome=1 need_browser=1 need_ow=1 need_watch=1 port name spawned= rc out
+  local bad need_docling=1 need_searx=1 need_chrome=1 need_browser=1 need_ow=1 need_watch=1 port name spawned= rc out t0
   if pgrep -x Bionic >/dev/null; then die "quit Bionic first"; fi
   [ -e .env ] || die "run ./stack init first"
   mkdir -p logs run
@@ -364,7 +424,9 @@ cmd_start() {
   bad=$(db_offbox) || die "cannot read Open WebUI settings"
   [ -z "$bad" ] || die "${bad%%$'\n'*}"
   tika_warning
+  docling_params_warn
   [ -x "$DOCLING_BIN" ] && [ -d docling/models ] || die "Docling not installed — see README (Documents)"
+  bad=$(ow_version_problem); [ -z "$bad" ] || die "$bad"
   grep -qxF "$DOCLING_MARKER" "$OW_LOADER" 2>/dev/null && grep -qxF "$DOCLING_MARKER" "$OW_RETRIEVAL" 2>/dev/null || die "Open WebUI's Docling page patch is missing — see README (Documents)"
   [ -x "$SEARXNG_PY" ] && [ -r searxng/settings.yml ] || die "SearXNG not installed — see README (Web search)"
   [ -x "$NODE_BIN" ] && [ -r "$PW_CLI" ] && [ -x "$CHROME_BIN" ] || die "browser not installed — see README (Live browser)"
@@ -419,15 +481,17 @@ cmd_start() {
   fi
   [ -n "$spawned" ] || return 0
   sleep 2
-  for name in $spawned; do
-    if ! pid_live "run/$name.pid" "$name"; then
-      echo "$name exited at start:"
-      tail -n 20 "logs/$name.log"
-      rm -f "run/$name.pid"
-      exit 1
-    fi
-  done
+  for name in $spawned; do pid_live "run/$name.pid" "$name" || exited_at_start "$name"; done
   if [ "$need_ow" -eq 1 ]; then echo "openwebui starting — first start can take a few minutes; check ./stack status"; fi
+  [ "$need_docling" -eq 1 ] && [ "$STACK_DOCLING_WAIT_SECS" -gt 0 ] || return 0
+  echo "waiting for docling (about 40 s)…"
+  t0=$SECONDS
+  until curl -q -sf -m 2 --noproxy '*' http://127.0.0.1:8070/health >/dev/null; do
+    pid_live run/docling.pid docling || exited_at_start docling
+    [ $((SECONDS - t0)) -lt "$STACK_DOCLING_WAIT_SECS" ] || { echo "docling still starting — check ./stack status"; return 0; }
+    sleep 1
+  done
+  echo "docling ready"
 }
 
 cmd_stop() {
@@ -496,6 +560,7 @@ cmd_status() {
       [ -z "$addr" ] || echo "WARNING: ${pair%:*} listens beyond this laptop ($addr)"
     done <<<"$(listen_addrs "${pair#*:}")"
   done
+  bad=$(ow_version_problem); [ -z "$bad" ] || echo "WARNING: $bad"
   if [ -e .env ]; then
     if bad=$(db_offbox); then
       while IFS= read -r line; do
@@ -505,6 +570,7 @@ cmd_status() {
       echo "WARNING: cannot read Open WebUI settings"
     fi
     tika_warning
+    docling_params_warn
   fi
   if [ -e .env ] && line=$(db_ro "select count(*), printf('%.1f', coalesce(sum(size),0)/1048576.0) from ($(cat unused-files.sql 2>/dev/null))" 2>/dev/null); then
     case $line in [1-9]*) echo "note: ${line% *} unused files (${line#* } MB) will be removed at the next ./stack start" ;; esac

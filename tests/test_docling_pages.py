@@ -51,10 +51,10 @@ def setUpModule():
             part = tmp / (rel.replace('/', '_') + '.rev')
             part.write_text(parts[rel])
             try:
-                _patch('-R', '-p1', '-d', str(tmp), '-i', str(part))
+                _patch('-R', '-F0', '-p1', '-d', str(tmp), '-i', str(part))
             except RuntimeError as e:
                 raise RuntimeError('installed patch differs from patch file') from e
-    _patch('-N', '-p1', '-d', str(tmp), '-i', str(PATCH))
+    _patch('-N', '-F0', '-p1', '-d', str(tmp), '-i', str(PATCH))
     for rel in (LOADER, ROUTER):
         _src[rel] = (tmp / rel).read_text()
 

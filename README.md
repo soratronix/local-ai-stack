@@ -32,9 +32,9 @@ Docling (127.0.0.1:8070, offline, Apple Vision OCR for Arabic and English) reads
 
 - Patch Open WebUI 0.13.5 once, so each page becomes its own chunk with a `page` number (dry run first; `-N` refuses to reverse a patch already applied; `start` checks the marker in both files):
 
-      ( cd openwebui/.venv/lib/python3.12/site-packages && patch -N --dry-run -p1 < ../../../../docling-pages.patch && patch -N -p1 < ../../../../docling-pages.patch )
+      ( cd openwebui/.venv/lib/python3.12/site-packages && patch -N -F0 --dry-run -p1 < ../../../../docling-pages.patch && patch -N -F0 -p1 < ../../../../docling-pages.patch )
 
-  Re-apply it after any Open WebUI upgrade (`start` refuses until it is back).
+  After an Open WebUI upgrade, follow Upgrading Open WebUI below (`start` refuses until it is done).
 - In Admin -> Documents: content extraction engine Docling, URL `http://127.0.0.1:8070`, API key copied with `grep '^DOCLING_API_KEY=' .env | cut -d= -f2 | pbcopy`, params `{"ocr_engine": "ocrmac", "ocr_lang": ["ar-SA", "en-US"]}` (Arabic first; OCR is used only for scanned pages — in digital PDFs, lines mixing Arabic and English can come out in the wrong order, a known Docling bug), hybrid search on, reranking model `BAAI/bge-reranker-v2-m3`, Full Text Threshold (Characters) `0`, Top K `40`, Top K Reranker `40`.
 - In Admin -> Settings -> Models -> Qwen4 -> Features, switch on **Preload files**, so every question searches the attached files and citations get page numbers (Open WebUI keeps these in its database, so `.env` alone does not change them).
 - Download the reranker first (~2.3 GB), because Open WebUI runs offline: `openwebui/.venv/bin/hf download BAAI/bge-reranker-v2-m3`.
@@ -43,7 +43,7 @@ Docling (127.0.0.1:8070, offline, Apple Vision OCR for Arabic and English) reads
 - Files uploaded before 2026-12-19 keep pageless pieces where a paragraph crosses a page break; upload them again (or reindex Knowledge, see above) to get the pages.
 - Speaker notes are indexed (not those of hidden slides: Docling marks the whole hidden slide invisible); reviewer comments are not.
 - Old formats `.doc`, `.xls`, `.ppt` are not supported: re-save them as `.docx`, `.xlsx`, `.pptx`.
-- For about 40 s after `./stack start`, uploads fail until `./stack status` shows docling up.
+- `./stack start` waits up to 90 s for Docling (it loads in about 40 s); if it says still starting, uploads work once `./stack status` shows docling up.
 - If the saved engine is still Tika, `start` and `status` print a warning (Tika no longer runs); switch it in Admin -> Documents.
 - Known limits: the spreadsheet preview always opens the first sheet (the citation and the answer still name the right one); every answer lists all attached files under Sources; hidden sheets are never indexed, so the model cannot see which sheet was hidden and may guess wrong.
 
@@ -85,3 +85,13 @@ SearXNG (127.0.0.1:8888) is Open WebUI's search backend. It asks only DuckDuckGo
 - The tool list is not a hard boundary: `browser_navigate` accepts `javascript:` URLs, and pages may register their own tools (WebMCP) whose names can pass the list.
 - `browser/out` keeps screenshots and snapshots of visited (possibly logged-in) pages. Delete its contents when you are done; purge doesn't.
 - If Chrome relaunches itself (an update) or you quit it with Cmd+Q, run `./stack stop` (kill the stray Chrome if `start` shows the 8063 kill hint) and `./stack start` to get the window back.
+
+## Upgrading Open WebUI
+
+`start` refuses (and `status` warns) while the installed Open WebUI is not the version in `OW_VERSION` (`stack`), because the patch, `purge.py` and the settings checks are written for that version.
+
+1. `./stack stop`.
+2. Upgrade Open WebUI in `openwebui/.venv`.
+3. Check the Docling page patch still fits exactly: `( cd openwebui/.venv/lib/python3.12/site-packages && patch -N -F0 --dry-run -p1 < ../../../../docling-pages.patch )`. If it fails, re-make `openwebui/docling-pages.patch` against the new code; otherwise apply it (the command in Documents).
+4. Re-check `purge.py`'s keep-rule and the web-search keys in `db_offbox` (`stack`) against the new version.
+5. Set `OW_VERSION` in `stack` and `OPENWEBUI_VERSION` in `purge.py` to the new version together, and run `bash tests/test_stack.sh` and `openwebui/.venv/bin/python -I tests/test_purge.py`.

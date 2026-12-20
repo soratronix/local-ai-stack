@@ -37,11 +37,12 @@ setup() {
   export OW_LOADER="$T/ow_loader_main.py" OW_RETRIEVAL="$T/ow_retrieval.py"
   printf 'x = 1\n%s\ndef docling_pages(j):\n    pass\n' "$PATCH_MARKER" >"$OW_LOADER"
   printf 'x = 1\n%s\ndef can_merge_chunks(a, b):\n    pass\n' "$PATCH_MARKER" >"$OW_RETRIEVAL"
+  export OW_SITE="$T/site"; mkdir -p "$OW_SITE/open_webui-0.13.5.dist-info"
   export SEARXNG_PY="$FAKES/searxng-python"
   : >"$STACK_HOME/browser/node_modules/@playwright/mcp/cli.js"
   export CHROME_BIN="$FAKES/chrome" NODE_BIN="$FAKES/node"
   export FAKE_UP_PORTS=""
-  export STACK_WATCH_SECS=3600
+  export STACK_WATCH_SECS=3600 STACK_DOCLING_WAIT_SECS=0
 }
 
 # kill_wait <pidfile>: kill the pid in the file and wait (up to 5s) for it to exit.
@@ -366,6 +367,40 @@ test_start_refuses_missing_patch() {
     no_launch
     mv "$f.keep" "$f"
   done
+}
+
+test_start_refuses_other_openwebui_version() {
+  init_env
+  local f
+  mv "$OW_SITE/open_webui-0.13.5.dist-info" "$OW_SITE/open_webui-0.14.0.dist-info"
+  expect_rejected 'Open WebUI is 0.14.0, but the stack and its Docling page patch are made for 0.13.5 — see README (Upgrading Open WebUI)'
+  # an upgrade also removes the patch markers: the version message must win
+  for f in "$OW_LOADER" "$OW_RETRIEVAL"; do printf 'x = 1\n' >"$f"; done
+  expect_rejected 'Open WebUI is 0.14.0, but'
+  ! out_has 'patch is missing' || fail "patch hint shown before the version message: $out"
+  rmdir "$OW_SITE/open_webui-0.14.0.dist-info"
+  expect_rejected 'Open WebUI is none,'
+  mkdir "$OW_SITE/open_webui-0.13.5.dist-info" "$OW_SITE/open_webui-0.14.0.dist-info"
+  expect_rejected 'Open WebUI is several,'
+}
+
+test_status_warns_other_openwebui_version() {
+  init_env
+  run_stack status
+  [ "$rc" -eq 0 ] || fail "status exited $rc: $out"
+  ! out_has 'Open WebUI is' || fail "unexpected version line: $out"
+  mv "$OW_SITE/open_webui-0.13.5.dist-info" "$OW_SITE/open_webui-0.14.0.dist-info"
+  run_stack status
+  [ "$rc" -eq 0 ] || fail "status exited $rc: $out"
+  out_has 'WARNING: Open WebUI is 0.14.0,' || fail "no version warning: $out"
+}
+
+test_version_pin_matches_purge() {
+  local a b
+  a=$(sed -n 's/^OW_VERSION=//p' "$REPO/stack")
+  b=$(sed -n "s/^OPENWEBUI_VERSION = '\(.*\)'\$/\1/p" "$REPO/purge.py")
+  [ -n "$a" ] || fail "no OW_VERSION in stack"
+  [ "$a" = "$b" ] || fail "OW_VERSION '$a' differs from purge.py OPENWEBUI_VERSION '$b'"
 }
 
 test_start_refuses_busy_docling_port() {
@@ -1680,7 +1715,9 @@ test_status_no_note_without_tables() {
   run_stack status
   [ "$rc" -eq 0 ] || fail "status exited $rc: $out"
   ! out_has 'note:' || fail "unexpected note: $out"
-  ! out_has 'WARNING' || fail "unexpected warning: $out"
+  # good_db leaves the engine empty, so the engine line is the only warning
+  [ "$(grep -c '^WARNING' <<<"$out")" -eq 1 ] || fail "want exactly one warning: $out"
+  out_has 'WARNING: documents engine is not Docling' || fail "unexpected warning: $out"
 }
 
 test_status_no_note_without_db() {
@@ -1707,6 +1744,138 @@ test_logs_purge() {
   run_stack logs purge
   [ "$rc" -eq 0 ] || fail "logs purge exited $rc: $out"
   out_has purge-line || fail "no purge log line: $out"
+}
+
+# --- Module 2d.1: Docling params and engine warnings ---
+GOOD_PARAMS='{"ocr_engine":"ocrmac","ocr_lang":["ar-SA","en-US"]}'
+# dparams_db [PARAMS]: fresh DB with engine docling (loopback URL, so start is not refused) and optional saved params.
+dparams_db() {
+  reset_db
+  dbset rag.content_extraction_engine '"docling"'
+  dbset rag.docling_server_url '"http://127.0.0.1:8070"'
+  [ -z "${1:-}" ] || dbset rag.docling_params "$1"
+  return 0
+}
+status_ok() { run_stack status; [ "$rc" -eq 0 ] || fail "status exited $rc: $out"; }
+# expect_params_warn PARAMS PROBLEM: status warns with exactly this problem
+expect_params_warn() {
+  dparams_db "$1"; status_ok
+  out_has "WARNING: Docling params: $2 — use {\"ocr_engine\": \"ocrmac\", \"ocr_lang\": [\"ar-SA\", \"en-US\"]} in Admin → Documents (README: Documents)" || fail "no '$2' warning for $1: $out"
+}
+
+test_docling_params_good_no_warning() {
+  init_env
+  dparams_db "$GOOD_PARAMS"; status_ok
+  ! out_has 'Docling params' || fail "warning for good params: $out"
+  dparams_db '{"ocr_engine":"ocrmac","ocr_lang":["ar-SA","en-US"],"force_ocr":false}'; status_ok
+  ! out_has 'Docling params' || fail "warning with force_ocr false: $out"
+  dparams_db '"{\"ocr_engine\":\"ocrmac\",\"ocr_lang\":[\"ar-SA\",\"en-US\"]}"'; status_ok
+  ! out_has 'Docling params' || fail "warning for string-wrapped params: $out"
+  start_ok
+  ! out_has 'Docling params' || fail "start warned for good params: $out"
+}
+
+test_docling_params_bad_warns() {
+  init_env
+  expect_params_warn '{"ocr_engine":"easyocr","ocr_lang":["ar-SA"]}' 'ocr_engine must be "ocrmac"'
+  expect_params_warn '{"ocr_engine":"ocrmac","ocr_lang":["ar-SA"],"ocr_preset":"easyocr"}' 'ocr_preset is not allowed'
+  expect_params_warn '{"ocr_engine":"ocrmac","ocr_lang":["en-US","ar-SA"]}' 'ocr_lang must start with "ar-SA"'
+  expect_params_warn '{"ocr_engine":"ocrmac","ocr_lang":"ar-SA,en-US"}' 'ocr_lang must start with "ar-SA"'
+  expect_params_warn '{"ocr_engine":"ocrmac","ocr_lang":["ar-SA"],"force_ocr":true}' 'force_ocr must be false'
+  expect_params_warn '{"ocr_engine":"ocrmac","ocr_lang":["ar-SA"],"force_ocr":"true"}' 'force_ocr must be false'
+  expect_params_warn '{"ocr_engine":"ocrmac","ocr_lang":["ar-SA"],"to_formats":["md"]}' 'to_formats is not allowed'
+  expect_params_warn '{}' 'ocr_engine must be "ocrmac"'
+  expect_params_warn '{"ocr_engine":"ocrmac"}' 'ocr_lang must start with "ar-SA"'
+  expect_params_warn '{"ocr_engine":"ocrmac","ocr_lang":[]}' 'ocr_lang must start with "ar-SA"'
+  expect_params_warn '{"ocr_engine":"ocrmac","ocr_lang":["ar-SA"],"ocr_engine":"easyocr"}' 'duplicated key ocr_engine'
+}
+
+test_docling_params_malformed_warns() {
+  init_env
+  dparams_db 'not json'
+  status_ok
+  out_has 'WARNING: Docling params: not a JSON object' || fail "no malformed warning: $out"
+  start_ok
+  out_has 'WARNING: Docling params: not a JSON object' || fail "no malformed warning at start: $out"
+  logged '^open-webui ' || fail "open-webui was not launched"
+}
+
+test_docling_params_env_fallback() {
+  init_env
+  rm -rf "$STACK_HOME/openwebui/data"
+  env_put DOCLING_PARAMS "'{\"ocr_engine\":\"ocrmac\",\"ocr_lang\":[\"en-US\"]}'"
+  status_ok
+  out_has 'WARNING: Docling params: ocr_lang must start with "ar-SA"' || fail "no .env fallback warning: $out"
+  # a single quote inside the JSON must not break the SQL
+  local sq="'"
+  env_put DOCLING_PARAMS "${sq}{\"ocr_engine\":\"o${sq}\"${sq}\"${sq}cr\"}${sq}"
+  grep -q "o'\"'\"'cr" "$STACK_HOME/.env" || fail "test .env line has no single quote"
+  status_ok
+  out_has 'WARNING: Docling params: ' || fail "no warning for a quoted value: $out"
+  ! out_has 'rror' || fail "sqlite error shown: $out"
+  start_ok
+  out_has 'WARNING: Docling params: ' || fail "no warning at start for a quoted value: $out"
+  ! out_has 'rror' || fail "sqlite error shown at start: $out"
+  reinit
+  status_ok
+  ! out_has 'Docling params' || fail "env.example's own value warned: $out"
+}
+
+test_docling_params_at_start() {
+  init_env
+  dparams_db '{"ocr_engine":"easyocr","ocr_lang":["ar-SA"]}'
+  start_ok
+  out_has 'WARNING: Docling params: ocr_engine must be "ocrmac"' || fail "no warning at start: $out"
+}
+
+test_documents_engine_not_docling_warns() {
+  init_env
+  reset_db; status_ok
+  out_has 'WARNING: documents engine is not Docling — citations have no page numbers (README: Documents)' || fail "no engine warning: $out"
+  dbset rag.content_extraction_engine '"tika"'; status_ok
+  ! out_has 'documents engine is not Docling' || fail "engine warning for Tika: $out"
+  out_has 'documents engine is still Tika' || fail "no Tika warning: $out"
+  dparams_db "$GOOD_PARAMS"; status_ok
+  ! out_has 'documents engine is not Docling' || fail "engine warning for Docling: $out"
+  ! out_has 'Docling params' || fail "params warning for good params: $out"
+}
+
+# --- Module 2d.1: start waits for Docling ---
+test_start_waits_for_docling() {
+  init_env
+  mkdir -p "$HOME/state"; echo 3 >"$HOME/state/ready_after.8070"
+  STACK_DOCLING_WAIT_SECS=20 run_stack start
+  [ "$rc" -eq 0 ] || fail "start exited $rc: $out"
+  out_has 'waiting for docling (about 40 s)' || fail "no wait line: $out"
+  out_has 'docling ready' || fail "no ready line: $out"
+  logged '^curl .*127.0.0.1:8070/health' || fail "docling health never polled"
+}
+
+test_start_docling_still_starting() {
+  init_env
+  STACK_DOCLING_WAIT_SECS=2 run_stack start
+  [ "$rc" -eq 0 ] || fail "start exited $rc: $out"
+  out_has 'docling still starting — check ./stack status' || fail "no still-starting line: $out"
+  ! out_has 'docling ready' || fail "docling reported ready: $out"
+}
+
+test_start_docling_dies_while_waiting() {
+  init_env
+  export DOCLING_BIN="$FAKES/docling-serve-dies"
+  STACK_DOCLING_WAIT_SECS=20 run_stack start
+  [ "$rc" -eq 1 ] || fail "start exited $rc, want 1: $out"
+  out_has 'waiting for docling' || fail "died before the wait began: $out"
+  out_has 'docling exited at start' || fail "no exit message: $out"
+  [ ! -e "$STACK_HOME/run/docling.pid" ] || fail "docling pid file left"
+}
+
+test_start_no_wait_when_docling_running() {
+  init_env
+  start_ok
+  STACK_DOCLING_WAIT_SECS=20 run_stack start
+  [ "$rc" -eq 0 ] || fail "second start exited $rc: $out"
+  out_has 'docling already running' || fail "no already-running line: $out"
+  ! out_has 'waiting for docling' || fail "waited for a running docling: $out"
 }
 
 test_lock_refuses_second_run() {

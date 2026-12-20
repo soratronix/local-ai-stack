@@ -95,6 +95,7 @@ Everything lives in `~/local-ai-stack/`:
 | 2b | Automatic file cleanup (deleted-chat files) | [02b-file-cleanup.md](02b-file-cleanup.md) | built 2026-12-13 (72 + 25 tests, live-gated) |
 | 2c | LM Studio watcher (re-load embedding model) | [02c-lmstudio-watcher.md](02c-lmstudio-watcher.md) | built 2026-12-13 (56 tests, live-gated) |
 | 2d | Page numbers in citations (Docling) | [02d-docling-page-citations.md](02d-docling-page-citations.md) | built + live-gated 2026-12-19 (105 + 27 + 25 tests), commit `bd3878a` |
+| 2d.1 | Docling hardening (OCR params warning, Open WebUI version pin, exact patching, start waits) | [02d1-docling-hardening.md](02d1-docling-hardening.md) | built + live-gated 2026-12-20 (118 + 27 + 25 tests) |
 | 3 | Web search: SearXNG | [03-websearch.md](03-websearch.md) | built + live-gated 2026-12-14 (84 + 25 tests) |
 | 3b | Live browser: Playwright MCP + real Chrome | [03b-live-browser.md](03b-live-browser.md) | built + live-gated 2026-12-16 (99 tests), commit `62d0d81` |
 | 4 | Sandbox: Open Terminal (Docker) | [04-sandbox.md](04-sandbox.md) | designed |
